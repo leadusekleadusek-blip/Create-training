@@ -1,6 +1,6 @@
 """
 PPT2Video Studio - Création de vidéos de formation professionnelles depuis PPTX/PDF.
-- Sélection visuelle directe à la souris sur la slide (streamlit-drawable-canvas)
+- Sélection visuelle directe à la souris sur la slide (tracé libre -> rectangle englobant)
 - Synchronisation au mot près sur la voix off (edge-tts WordBoundary)
 - Effets Motion Design haute qualité (Spotlight doux, Carte Loupe, Surlignage, Soulignement, Badges)
 """
@@ -240,38 +240,14 @@ def generate_callout_overlay(base_1080p: Image.Image, action: dict, step_idx: in
 
 
 def build_canvas_background(slide_path: Path, actions: list[dict], active_idx: int | None, width_px: int, height_px: int) -> Image.Image:
-    """Prépare le fond du canvas en affichant déjà les autres zones enregistrées sur la slide."""
+    """Prépare le fond du canvas en affichant les zones enregistrées sur la slide."""
     canvas = prepare_base_1080p(slide_path)
     for idx, act in enumerate(actions):
         if idx == active_idx:
-            continue  # La zone en cours d'édition est gérée directement par le rectangle interactif du canvas
+            continue
         overlay = generate_callout_overlay(canvas, act, idx + 1)
         canvas = Image.alpha_composite(canvas, overlay)
     return canvas.resize((width_px, height_px), Image.Resampling.LANCZOS).convert("RGB")
-
-
-def actions_to_initial_drawing(actions: list[dict], active_idx: int | None, canvas_w: int, canvas_h: int) -> dict:
-    """Injecte le rectangle de l'étape sélectionnée dans le canvas pour pouvoir le déplacer/redimensionner à la souris."""
-    if active_idx is None or active_idx >= len(actions):
-        return {"version": "4.4.0", "objects": []}
-    act = actions[active_idx]
-    return {
-        "version": "4.4.0",
-        "objects": [
-            {
-                "type": "rect",
-                "left": (act["x"] / 100.0) * canvas_w,
-                "top": (act["y"] / 100.0) * canvas_h,
-                "width": (act["w"] / 100.0) * canvas_w,
-                "height": (act["h"] / 100.0) * canvas_h,
-                "scaleX": 1.0,
-                "scaleY": 1.0,
-                "fill": "rgba(37, 99, 235, 0.18)",
-                "stroke": "#2563EB",
-                "strokeWidth": 3,
-            }
-        ],
-    }
 
 
 # --------------------------------------------------------------------------
@@ -686,7 +662,7 @@ if uploaded:
     workdir = st.session_state["workdir"]
 
     slide_configs = []
-    CANVAS_W, CANVAS_H = 560, 315  # Format 16:9 exact pour le tracé à la souris
+    CANVAS_W, CANVAS_H = 560, 315
 
     for i, img in enumerate(images):
         actions_key = f"actions_{file_id}_{i}"
@@ -796,51 +772,42 @@ if uploaded:
 
                 st.session_state[actions_key] = updated_actions
 
-            # Colonne de gauche : Zone interactive pour tracer/déplacer le cadre à la souris
+            # Colonne de gauche : Zone interactive pour entourer à la souris
             with c_img:
                 st.markdown(f"**Diapo {i + 1}**")
                 if updated_actions:
                     step_labels = [f"Étape {k + 1}" for k in range(len(updated_actions))]
                     active_idx = st.radio(
-                        "Sélectionne l'étape à tracer / ajuster sur l'image :",
+                        "Sélectionne l'étape à entourer sur l'image :",
                         options=list(range(len(updated_actions))),
                         format_func=lambda k: step_labels[k],
                         horizontal=True,
                         key=f"active_step_{file_id}_{i}",
                     )
-                    draw_mode = st.radio(
-                        "Outil souris :",
-                        options=["rect", "transform"],
-                        format_func=lambda m: "✏️ Tracer un rectangle" if m == "rect" else "✋ Déplacer / Redimensionner",
-                        horizontal=True,
-                        key=f"mode_{file_id}_{i}",
-                    )
+                    st.caption("✏️ Passe la souris sur l'élément à mettre en avant (entoure-le ou trace une diagonale dessus).")
 
-                    bg_pil = build_canvas_background(img, updated_actions, active_idx, CANVAS_W, CANVAS_H)
-                    init_json = actions_to_initial_drawing(updated_actions, active_idx, CANVAS_W, CANVAS_H)
+                    bg_pil = build_canvas_background(img, updated_actions, None, CANVAS_W, CANVAS_H)
 
                     canvas_res = st_canvas(
-                        fill_color="rgba(37, 99, 235, 0.18)",
-                        stroke_width=3,
+                        fill_color="rgba(37, 99, 235, 0.2)",
+                        stroke_width=4,
                         stroke_color="#2563EB",
                         background_image=bg_pil,
-                        initial_drawing=init_json,
                         update_streamlit=True,
                         height=CANVAS_H,
                         width=CANVAS_W,
-                        drawing_mode=draw_mode,
+                        drawing_mode="freedraw",
                         key=f"canvas_{file_id}_{i}_{active_idx}_{len(updated_actions)}",
                     )
 
-                    # Lecture directe du rectangle tracé ou déplacé par l'utilisateur
                     if canvas_res.json_data is not None:
                         objs = canvas_res.json_data.get("objects", [])
                         if objs:
-                            last_obj = objs[-1]  # Si l'utilisateur trace un nouveau rectangle, on prend le dernier
+                            last_obj = objs[-1]
                             raw_x = float(last_obj.get("left", 0))
                             raw_y = float(last_obj.get("top", 0))
-                            raw_w = float(last_obj.get("width", 50)) * float(last_obj.get("scaleX", 1.0))
-                            raw_h = float(last_obj.get("height", 30)) * float(last_obj.get("scaleY", 1.0))
+                            raw_w = float(last_obj.get("width", 40)) * float(last_obj.get("scaleX", 1.0))
+                            raw_h = float(last_obj.get("height", 25)) * float(last_obj.get("scaleY", 1.0))
 
                             updated_actions[active_idx]["x"] = max(0.0, min(98.0, (raw_x / CANVAS_W) * 100.0))
                             updated_actions[active_idx]["y"] = max(0.0, min(98.0, (raw_y / CANVAS_H) * 100.0))
