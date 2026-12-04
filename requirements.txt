@@ -3,3 +3,4 @@ pymupdf
 python-pptx
 edge-tts
 imageio-ffmpeg
+pillow
