@@ -498,7 +498,7 @@ uploaded = st.file_uploader("Charge ton PowerPoint (.pptx) ou ton PDF", type=["p
 if uploaded:
     file_id = hashlib.md5(uploaded.getvalue()).hexdigest()
     if st.session_state.get("file_id") != file_id:
-        for k in ("file_id", "workdir", "images", "video"):
+        for k in ("file_id", "workdir", "images", "video", "effects_log", "stats"):
             st.session_state.pop(k, None)
         with st.spinner("Conversion des diapos en images…"):
             try:
@@ -533,14 +533,14 @@ if uploaded:
                 [EFFECTS[c] for c in chosen_effects], max_effects, dim, progress,
             )
             st.session_state["video"] = final.read_bytes()
-            st.session_state["stats"] = stats
+            st.session_state["effects_log"] = stats
         except Exception as e:
             st.error(f"Échec de la génération : {e}")
 
     if st.session_state.get("video"):
-        stats = st.session_state.get("stats") or []
+        stats = st.session_state.get("effects_log") or []
         if stats:
-            st.caption("Effets utilisés : " + " · ".join(f"diapo {i} : {', '.join(k)}" for i, k in stats))
+            st.caption("Effets utilisés : " + " · ".join(f"diapo {n} : {', '.join(map(str, kinds))}" for n, kinds in stats))
         elif chosen_effects:
             st.info(
                 "Aucun effet n'a pu être placé : reprends dans ta voix off les mots-clés des puces de la diapo, "
