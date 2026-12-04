@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unicodedata
 from pathlib import Path
 
@@ -189,24 +190,78 @@ def prepare_document(uploaded):
 # --------------------------------------------------------------------------
 # Voix et vidéo
 # --------------------------------------------------------------------------
-async def _tts(text, voice, rate, out_path):
-    """Génère la voix et récupère, si le serveur les fournit, les instants où chaque mot est dit."""
+FALLBACK_USED = []  # diapos pour lesquelles la voix de secours a été utilisée
+
+
+async def _tts_once(text, voice, rate, out_path, boundary):
+    """Un essai de génération de voix ; renvoie les instants des mots si le serveur les fournit."""
     try:
-        comm = edge_tts.Communicate(text, voice, rate=rate, boundary="WordBoundary")
+        comm = edge_tts.Communicate(text, voice, rate=rate, **({"boundary": boundary} if boundary else {}))
     except TypeError:
         comm = edge_tts.Communicate(text, voice, rate=rate)
-    events = []
+    events, got_audio = [], False
     with open(out_path, "wb") as f:
         async for chunk in comm.stream():
             if chunk["type"] == "audio":
+                got_audio = True
                 f.write(chunk["data"])
             elif chunk["type"] in ("WordBoundary", "SentenceBoundary"):
                 events.append((chunk["offset"] / 1e7, chunk.get("text", "")))
+    if not got_audio:
+        raise RuntimeError("Aucun son reçu")
     return events
 
 
-def synthesize(text, voice, speed_pct, out_path: Path):
-    return asyncio.run(_tts(text, voice, f"{speed_pct:+d}%", out_path))
+def chunk_text(text, limit=400):
+    """Découpe le texte en morceaux courts : le service de voix coupe la connexion sur les longs textes."""
+    chunks, cur = [], ""
+    for s in split_sentences(text):
+        if cur and len(cur) + len(s) + 1 > limit:
+            chunks.append(cur)
+            cur = s
+        else:
+            cur = f"{cur} {s}".strip()
+    if cur:
+        chunks.append(cur)
+    return chunks or [text]
+
+
+def fallback_voice(text, out_path):
+    """Voix de secours gratuite (Google), utilisée si le service Microsoft refuse de répondre."""
+    from gtts import gTTS
+    gTTS(text, lang="fr").save(str(out_path))
+
+
+def synthesize(text, voice, speed_pct, out_path: Path, slide_no=0):
+    rate = f"{speed_pct:+d}%"
+    parts, events, offset = [], [], 0.0
+    for n, chunk in enumerate(chunk_text(text)):
+        part = out_path.with_name(f"{out_path.stem}_p{n}.mp3")
+        ev, last_err = None, None
+        for attempt in range(4):  # 1er essai avec les instants des mots, les suivants en mode simple
+            try:
+                ev = asyncio.run(_tts_once(chunk, voice, rate, part, "WordBoundary" if attempt == 0 else None))
+                break
+            except Exception as e:
+                last_err = e
+                time.sleep(1.5 * (attempt + 1))
+        if ev is None:
+            try:
+                fallback_voice(chunk, part)
+                ev = []
+                FALLBACK_USED.append(slide_no)
+            except Exception as e2:
+                raise RuntimeError(
+                    "La voix n'a pas pu être générée (service Microsoft puis service de secours). "
+                    f"Réessaie dans quelques minutes. Détail : {last_err} / {e2}"
+                )
+        events += [(offset + t, tx) for t, tx in ev]
+        offset += audio_duration(part)
+        parts.append(part)
+    with open(out_path, "wb") as f:
+        for p in parts:
+            f.write(p.read_bytes())
+    return events
 
 
 def run_ffmpeg(args):
@@ -442,7 +497,7 @@ def generate_video(workdir, images, scripts, blocks, voice, speed_pct, pause, si
             build_segment(img, None, pause, silent_duration, seg)
         else:
             audio = workdir / f"voice_{i + 1:03d}.mp3"
-            events = synthesize(text, voice, speed_pct, audio)
+            events = synthesize(text, voice, speed_pct, audio, i + 1)
             effects = []
             if allowed and blocks[i]:
                 hi, s, ox, oy = fit_canvas(Image.open(img))
@@ -539,6 +594,13 @@ if uploaded:
 
     if st.session_state.get("video"):
         stats = st.session_state.get("effects_log") or []
+        if FALLBACK_USED:
+            st.warning(
+                "Le service de voix Microsoft n'a pas répondu pour la diapo "
+                + ", ".join(str(n) for n in sorted(set(FALLBACK_USED)))
+                + " : une voix de secours (Google, plus simple, sans réglage de vitesse) a été utilisée. "
+                "Relance la génération plus tard pour retrouver la voix choisie."
+            )
         if stats:
             st.caption("Effets utilisés : " + " · ".join(f"diapo {n} : {', '.join(map(str, kinds))}" for n, kinds in stats))
         elif chosen_effects:
