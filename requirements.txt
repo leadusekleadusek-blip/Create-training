@@ -4,4 +4,3 @@ python-pptx
 edge-tts
 imageio-ffmpeg
 pillow
-gtts
