@@ -1,16 +1,16 @@
 """
 PPT2Video Studio - Création de vidéos de formation professionnelles depuis PPTX/PDF.
-Moteur graphique haute qualité :
-- Timeline multi-actions illimitée par diapo (plusieurs mises en avant successives)
-- Effets Motion Design avec fondu fluide (Spotlight doux, Carte Loupe avec ombre portée,
-  Surlignage balayé, Soulignement animé, Badges numérotés)
-- Mouvements de caméra fluides & 28 transitions xfade
-- Présentatrice en médaillon circulaire (vidéo ou photo animée)
+Synchronisation intelligente au mot près :
+- Récupération native des timestamps exacts chaque mot via edge-tts
+- Déclenchement des mises en avant directement sur un mot ou une phrase de la voix off
+- Effets Motion Design haute qualité (Spotlight doux, Carte Loupe, Surlignage, Soulignement, Badges)
+- Mouvements de caméra fluides, transitions xfade & présentatrice en médaillon
 """
 
 import asyncio
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -74,6 +74,13 @@ ACCENT_COLORS = {
     "Vert Validation (#16A34A)": (22, 163, 74),
     "Jaune Surligneur (#FACC15)": (250, 204, 21),
     "Rouge Alerte (#DC2626)": (220, 38, 38),
+}
+
+DURATION_MODES = {
+    "Jusqu'à l'étape suivante (ou fin de diapo)": "until_next",
+    "Jusqu'à la fin de la diapo": "until_end",
+    "Pendant 3 secondes": "fixed_3",
+    "Pendant 5 secondes": "fixed_5",
 }
 
 
@@ -150,7 +157,6 @@ def prepare_document(uploaded):
 # 2. Moteur Graphique Haute Définition (Pillow -> Calques Alpha 1920x1080)
 # --------------------------------------------------------------------------
 def prepare_base_1080p(slide_path: Path) -> Image.Image:
-    """Met la diapo au format exact 1920x1080 RGBA sur fond blanc."""
     src = Image.open(slide_path).convert("RGBA")
     ratio = min(1920 / src.width, 1080 / src.height)
     nw, nh = int(src.width * ratio), int(src.height * ratio)
@@ -161,7 +167,6 @@ def prepare_base_1080p(slide_path: Path) -> Image.Image:
 
 
 def generate_callout_overlay(base_1080p: Image.Image, action: dict, step_idx: int) -> Image.Image:
-    """Crée un calque graphique 1920x1080 transparent avec rendu studio pour une action."""
     W, H = 1920, 1080
     layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     draw = ImageDraw.Draw(layer)
@@ -175,26 +180,20 @@ def generate_callout_overlay(base_1080p: Image.Image, action: dict, step_idx: in
     bw, bh = max(10, x2 - x1), max(10, y2 - y1)
 
     if style == "spotlight_soft":
-        # Masque sombre avec découpe arrondie floutée (effet projecteur cinéma)
         dark = Image.new("RGBA", (W, H), (15, 23, 42, 155))
         mask = Image.new("L", (W, H), 255)
-        m_draw = ImageDraw.Draw(mask)
-        m_draw.rounded_rectangle([x1, y1, x2, y2], radius=22, fill=0)
+        ImageDraw.Draw(mask).rounded_rectangle([x1, y1, x2, y2], radius=22, fill=0)
         mask = mask.filter(ImageFilter.GaussianBlur(radius=14))
         dark.putalpha(mask.point(lambda p: int(p * 0.62)))
         layer = Image.alpha_composite(layer, dark)
-        # Fine lueur d'accentuation autour de la zone éclairée
-        glow_draw = ImageDraw.Draw(layer)
-        glow_draw.rounded_rectangle([x1, y1, x2, y2], radius=22, outline=(*rgb, 210), width=4)
+        ImageDraw.Draw(layer).rounded_rectangle([x1, y1, x2, y2], radius=22, outline=(*rgb, 210), width=4)
 
     elif style == "pop_card":
-        # Extrait la zone, l'agrandit de 14% et l'affiche au-dessus avec ombre portée réaliste
         crop_box = base_1080p.crop((x1, y1, x2, y2))
         scale = 1.14
         nw, nh = int(bw * scale), int(bh * scale)
         zoomed = crop_box.resize((nw, nh), Image.Resampling.LANCZOS)
 
-        # Coins arrondis sur la carte zoomée
         card_mask = Image.new("L", (nw, nh), 0)
         ImageDraw.Draw(card_mask).rounded_rectangle([0, 0, nw, nh], radius=16, fill=255)
         zoomed.putalpha(card_mask)
@@ -202,7 +201,6 @@ def generate_callout_overlay(base_1080p: Image.Image, action: dict, step_idx: in
         px = max(20, min(W - nw - 20, x1 - (nw - bw) // 2))
         py = max(20, min(H - nh - 20, y1 - (nh - bh) // 2))
 
-        # Ombre portée floutée
         shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         ImageDraw.Draw(shadow).rounded_rectangle(
             [px + 8, py + 14, px + nw + 8, py + nh + 14], radius=18, fill=(15, 23, 42, 120)
@@ -213,18 +211,14 @@ def generate_callout_overlay(base_1080p: Image.Image, action: dict, step_idx: in
         ImageDraw.Draw(layer).rounded_rectangle([px, py, px + nw, py + nh], radius=16, outline=(*rgb, 240), width=5)
 
     elif style == "highlighter":
-        # Surlignage moderne arrondi semi-transparent
         hl_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         ImageDraw.Draw(hl_layer).rounded_rectangle([x1, y1, x2, y2], radius=12, fill=(*rgb, 85))
         layer = Image.alpha_composite(layer, hl_layer)
 
     elif style == "underline":
-        # Ligne d'accentuation élégante avec léger halo sous la zone sélectionnée
-        line_y = y2
-        draw.rounded_rectangle([x1, line_y - 4, x2, line_y + 4], radius=4, fill=(*rgb, 240))
+        draw.rounded_rectangle([x1, y2 - 4, x2, y2 + 4], radius=4, fill=(*rgb, 240))
 
     elif style == "badge":
-        # Pastille numérotée moderne placée en haut à gauche de la zone ciblée
         r = 28
         bx, by = max(r + 10, x1), max(r + 10, y1)
         shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
@@ -247,7 +241,6 @@ def generate_callout_overlay(base_1080p: Image.Image, action: dict, step_idx: in
 
 
 def render_multi_preview(slide_path: Path, actions: list[dict]) -> Image.Image:
-    """Superpose toutes les actions configurées sur la miniature pour vérification immédiate."""
     canvas = prepare_base_1080p(slide_path)
     for idx, act in enumerate(actions, start=1):
         overlay = generate_callout_overlay(canvas, act, idx)
@@ -256,14 +249,98 @@ def render_multi_preview(slide_path: Path, actions: list[dict]) -> Image.Image:
 
 
 # --------------------------------------------------------------------------
-# 3. Synthèse Vocale & Animation Présentatrice
+# 3. Synthèse Vocale + Extraction des Timestamps Exactes par Mot (Edge-TTS)
 # --------------------------------------------------------------------------
-async def _tts(text, voice, rate, out_path):
-    await edge_tts.Communicate(text, voice, rate=rate).save(str(out_path))
+async def _tts_with_timings(text: str, voice: str, rate: str, out_path: Path) -> list[dict]:
+    """Génère le MP3 et retourne la liste exacte des mots avec leur temps de début/fin en secondes."""
+    communicate = edge_tts.Communicate(text, voice, rate=rate)
+    word_timings = []
+    with open(out_path, "wb") as audio_file:
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                audio_file.write(chunk["data"])
+            elif chunk["type"] == "WordBoundary":
+                # Edge-TTS fournit offset et duration en unités de 100 nanosecondes
+                start_sec = chunk["offset"] / 10_000_000.0
+                dur_sec = chunk["duration"] / 10_000_000.0
+                word_timings.append({
+                    "word": chunk["text"],
+                    "start": start_sec,
+                    "end": start_sec + dur_sec,
+                })
+    return word_timings
 
 
-def synthesize(text, voice, speed_pct, out_path: Path):
-    asyncio.run(_tts(text, voice, f"{speed_pct:+d}%", out_path))
+def synthesize_with_timings(text: str, voice: str, speed_pct: int, out_path: Path) -> list[dict]:
+    return asyncio.run(_tts_with_timings(text, voice, f"{speed_pct:+d}%", out_path))
+
+
+def _normalize(s: str) -> str:
+    return re.sub(r"[^\w\s]", "", s.lower()).strip()
+
+
+def resolve_action_timings(actions: list[dict], word_timings: list[dict], slide_duration: float) -> list[dict]:
+    """Convertit les déclencheurs textuels en secondes exactes à partir des word_timings."""
+    if not actions:
+        return []
+
+    # 1. Trouver le timestamp de début exact pour chaque action
+    resolved = []
+    norm_words = [_normalize(w["word"]) for w in word_timings]
+
+    for idx, act in enumerate(actions):
+        trigger = _normalize(act.get("trigger_phrase", ""))
+        start_sec = 0.0
+
+        if trigger and word_timings:
+            trigger_tokens = trigger.split()
+            n_tok = len(trigger_tokens)
+            found_idx = None
+
+            # Recherche de la séquence exacte de mots dans le flux audio
+            for i in range(len(norm_words) - n_tok + 1):
+                if norm_words[i : i + n_tok] == trigger_tokens:
+                    found_idx = i
+                    break
+
+            # Fallback : recherche du premier mot correspondant si la phrase a été légèrement modifiée
+            if found_idx is None and trigger_tokens:
+                for i, nw in enumerate(norm_words):
+                    if trigger_tokens[0] in nw:
+                        found_idx = i
+                        break
+
+            if found_idx is not None:
+                # Léger décalage de -0.15s pour que l'effet visuel accompagne l'attaque de la voix
+                start_sec = max(0.0, word_timings[found_idx]["start"] - 0.15)
+            else:
+                # Répartition proportionnelle de secours si introuvable
+                start_sec = (idx / max(1, len(actions))) * (slide_duration * 0.8)
+        else:
+            start_sec = 0.2
+
+        resolved.append({**act, "resolved_start": start_sec})
+
+    # Tri chronologique selon l'ordre d'apparition dans la phrase
+    resolved.sort(key=lambda a: a["resolved_start"])
+
+    # 2. Calculer le timestamp de fin selon le mode choisi
+    for idx, act in enumerate(resolved):
+        mode = act.get("duration_mode", "until_next")
+        s = act["resolved_start"]
+        if mode == "until_next" and idx + 1 < len(resolved):
+            e = max(s + 0.5, resolved[idx + 1]["resolved_start"])
+        elif mode == "fixed_3":
+            e = min(slide_duration, s + 3.0)
+        elif mode == "fixed_5":
+            e = min(slide_duration, s + 5.0)
+        else:  # until_end ou dernière étape de until_next
+            e = slide_duration
+
+        act["start"] = s
+        act["end"] = e
+
+    return resolved
 
 
 def generate_talking_avatar_did(image_path: Path, audio_path: Path, api_key: str, out_mp4: Path) -> Path:
@@ -293,7 +370,7 @@ def generate_talking_avatar_did(image_path: Path, audio_path: Path, api_key: str
 
 
 # --------------------------------------------------------------------------
-# 4. Moteur Vidéo FFmpeg (Multi-overlays animés + Caméra + Médaillon)
+# 4. Moteur Vidéo FFmpeg
 # --------------------------------------------------------------------------
 def get_duration(media_path: Path) -> float:
     res = subprocess.run([FFMPEG, "-i", str(media_path)], capture_output=True, text=True)
@@ -339,16 +416,20 @@ def build_segment(
     slide_idx: int,
     image: Path,
     audio: Path | None,
+    word_timings: list[dict],
     pause: float,
     silent_duration: float,
     effect_code: str,
-    actions: list[dict],
+    raw_actions: list[dict],
     presenter_media: Path | None,
     presenter_pos: str,
     out: Path,
 ) -> float:
     duration = (get_duration(audio) + pause) if audio is not None else silent_duration
     vf_slide = build_camera_filter(effect_code, duration)
+
+    # Conversion automatique des mots déclencheurs en timestamps exacts
+    actions = resolve_action_timings(raw_actions, word_timings, duration)
 
     inputs = ["-loop", "1", "-framerate", "25", "-t", f"{duration:.3f}", "-i", str(image)]
     next_input_idx = 1
@@ -364,7 +445,6 @@ def build_segment(
     filter_chains = [f"[0:v]{vf_slide}[v_base]"]
     current_v = "[v_base]"
 
-    # Génération et incrustation séquentielle de chaque action graphique avec fondu fluide (0.35s)
     if actions:
         base_1080p = prepare_base_1080p(image)
         for act_i, act in enumerate(actions, start=1):
@@ -385,7 +465,6 @@ def build_segment(
             ov_tag = f"[ov_{act_i}]"
             out_tag = f"[v_step_{act_i}]"
 
-            # Fondu d'entrée et de sortie doux sur le calque alpha
             filter_chains.append(
                 f"[{in_idx}:v]format=rgba,"
                 f"fade=t=in:st={t_start:.2f}:d={fade_d:.2f}:alpha=1,"
@@ -396,7 +475,6 @@ def build_segment(
             )
             current_v = out_tag
 
-    # Incrustation de la présentatrice en médaillon circulaire
     if presenter_media is not None and presenter_media.exists():
         is_image = presenter_media.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
         if is_image:
@@ -423,11 +501,9 @@ def build_segment(
         filter_chains.append(f"{current_v}null[vout]")
 
     filter_chains.append(af_filter)
-    filter_complex = ";".join(filter_chains)
-
     run_ffmpeg([
         *inputs,
-        "-filter_complex", filter_complex,
+        "-filter_complex", ";".join(filter_chains),
         "-map", "[vout]",
         "-map", "[aout]",
         "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-r", "25",
@@ -504,14 +580,14 @@ def generate_video(
     total = len(images)
 
     for i, (img, cfg) in enumerate(zip(images, slide_configs)):
-        progress.progress((i / total) * 0.85, text=f"Rendu diapo {i + 1}/{total}…")
+        progress.progress((i / total) * 0.85, text=f"Synthèse & rendu diapo {i + 1}/{total}…")
         seg = workdir / f"seg_{i + 1:03d}.mp4"
         text = (cfg["script"] or "").strip()
 
-        audio, slide_presenter = None, None
+        audio, word_timings, slide_presenter = None, [], None
         if text:
             audio = workdir / f"voice_{i + 1:03d}.mp3"
-            synthesize(text, voice, speed_pct, audio)
+            word_timings = synthesize_with_timings(text, voice, speed_pct, audio)
             if presenter_path is not None:
                 is_img = presenter_path.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
                 if is_img and did_api_key.strip():
@@ -521,7 +597,7 @@ def generate_video(
                     slide_presenter = presenter_path
 
         dur = build_segment(
-            workdir, i + 1, img, audio, pause, silent_duration,
+            workdir, i + 1, img, audio, word_timings, pause, silent_duration,
             cfg["effect"], cfg["actions"], slide_presenter, presenter_pos, seg,
         )
         segments.append(seg)
@@ -535,7 +611,26 @@ def generate_video(
 
 
 # --------------------------------------------------------------------------
-# 5. Interface Streamlit
+# 5. Utilitaires d'aide à la sélection textuelle dans l'interface
+# --------------------------------------------------------------------------
+def extract_phrase_suggestions(script_text: str) -> list[str]:
+    """Découpe le texte en morceaux de phrases naturels pour faciliter la sélection en 1 clic."""
+    if not script_text.strip():
+        return []
+    # Découpage sur ponctuation forte ou virgules
+    chunks = [c.strip() for c in re.split(r"[.!?;:\n]+|,\s+", script_text) if c.strip()]
+    suggestions = ["Dès le début de la diapo"]
+    for c in chunks:
+        words = c.split()
+        # On garde les 4 premiers mots comme repère clair
+        snippet = " ".join(words[:5])
+        if snippet not in suggestions:
+            suggestions.append(snippet)
+    return suggestions
+
+
+# --------------------------------------------------------------------------
+# 6. Interface Streamlit
 # --------------------------------------------------------------------------
 st.set_page_config(page_title="PPT → Vidéo Studio", page_icon="🎬", layout="wide")
 st.title("🎬 Studio PPT → Vidéo de Formation")
@@ -614,55 +709,70 @@ if uploaded:
                     e_col2.caption("Première diapositive")
                     chosen_tr, chosen_trd = "Aucune (cut net)", 0.0
 
-                # Ligne 2 : Script voix off (avec estimation de durée affichée)
+                # Ligne 2 : Script voix off
                 script_txt = st.text_area(
                     f"🎙️ Texte voix off — Diapo {i + 1}",
                     key=f"script_{file_id}_{i}",
-                    height=110,
+                    height=115,
                 )
-                est_sec = max(silent_duration, round(len(script_txt.split()) / 2.4 + pause, 1)) if script_txt.strip() else silent_duration
-                st.caption(f"⏱️ Durée estimée de la diapo : ~{est_sec} s")
 
-                # Ligne 3 : Timeline des mises en avant successives
-                st.markdown("**🎯 Séquence des mises en avant sur cette diapo**")
-                if st.button("➕ Ajouter une mise en avant", key=f"add_act_{file_id}_{i}"):
-                    prev_end = st.session_state[actions_key][-1]["end"] if st.session_state[actions_key] else 0.5
+                # Ligne 3 : Déclencheurs synchronisés sur le texte
+                st.markdown("**🎯 Mises en avant synchronisées sur le texte**")
+                suggestions = extract_phrase_suggestions(script_txt)
+
+                if st.button("➕ Ajouter une mise en avant sur un passage", key=f"add_act_{file_id}_{i}"):
+                    default_trig = suggestions[min(len(st.session_state[actions_key]) + 1, len(suggestions) - 1)] if suggestions else ""
                     st.session_state[actions_key].append({
                         "style": "spotlight_soft",
                         "color": "Bleu Corporate (#2563EB)",
-                        "start": round(prev_end, 1),
-                        "end": round(prev_end + 3.5, 1),
+                        "trigger_phrase": default_trig,
+                        "duration_mode": "until_next",
                         "x": 15, "y": 25, "w": 70, "h": 20,
                     })
                     st.rerun()
 
                 updated_actions = []
                 for idx, act in enumerate(st.session_state[actions_key]):
-                    with st.expander(
-                        f"Étape {idx + 1} : {act['start']}s → {act['end']}s",
-                        expanded=True,
-                    ):
-                        r1_c1, r1_c2, r1_c3, r1_c4, r1_c5 = st.columns([2.2, 1.5, 1, 1, 0.5])
+                    title_preview = act.get("trigger_phrase") or "Début de diapo"
+                    with st.expander(f"Étape {idx + 1} — Quand la voix dit : « {title_preview} »", expanded=True):
+                        # Choix du passage déclencheur (liste rapide ou saisie libre d'un mot exact)
+                        t_col1, t_col2 = st.columns([1.4, 1.6])
+                        pick_options = ["✍️ Saisir un mot / passage exact..."] + suggestions
+                        picked = t_col1.selectbox(
+                            "Choisir un segment de phrase",
+                            pick_options,
+                            index=pick_options.index(act["trigger_phrase"]) if act.get("trigger_phrase") in pick_options else 0,
+                            key=f"pick_{file_id}_{i}_{idx}",
+                        )
+                        custom_val = "" if picked == "Dès le début de la diapo" else (picked if picked != "✍️ Saisir un mot / passage exact..." else act.get("trigger_phrase", ""))
+                        trigger_phrase = t_col2.text_input(
+                            "Mot ou groupe de mots déclencheur",
+                            value=custom_val,
+                            placeholder="Ex: équipement de protection",
+                            key=f"trig_{file_id}_{i}_{idx}",
+                        )
+
+                        # Style, couleur, durée et suppression
+                        r2_c1, r2_c2, r2_c3, r2_c4 = st.columns([2, 1.4, 1.8, 0.4])
                         style_labels = list(PRO_CALLOUT_STYLES.keys())
                         cur_style_idx = list(PRO_CALLOUT_STYLES.values()).index(act["style"])
-                        chosen_st = r1_c1.selectbox(
-                            "Effet visuel", style_labels, index=cur_style_idx, key=f"st_{file_id}_{i}_{idx}"
-                        )
-                        chosen_col = r1_c2.selectbox(
+                        chosen_st = r2_c1.selectbox("Effet visuel", style_labels, index=cur_style_idx, key=f"st_{file_id}_{i}_{idx}")
+
+                        chosen_col = r2_c2.selectbox(
                             "Couleur", list(ACCENT_COLORS.keys()),
                             index=list(ACCENT_COLORS.keys()).index(act["color"]),
                             key=f"col_{file_id}_{i}_{idx}",
                         )
-                        t_start = r1_c3.number_input(
-                            "Début (s)", 0.0, 120.0, float(act["start"]), 0.5, key=f"ts_{file_id}_{i}_{idx}"
-                        )
-                        t_end = r1_c4.number_input(
-                            "Fin (s)", 0.5, 120.0, float(act["end"]), 0.5, key=f"te_{file_id}_{i}_{idx}"
-                        )
-                        if r1_c5.button("🗑️", key=f"del_{file_id}_{i}_{idx}", help="Supprimer cette étape"):
+
+                        dur_labels = list(DURATION_MODES.keys())
+                        cur_dur_idx = list(DURATION_MODES.values()).index(act.get("duration_mode", "until_next"))
+                        chosen_dur_mode = r2_c3.selectbox("Maintien", dur_labels, index=cur_dur_idx, key=f"dm_{file_id}_{i}_{idx}")
+
+                        if r2_c4.button("🗑️", key=f"del_{file_id}_{i}_{idx}", help="Supprimer"):
                             st.session_state[actions_key].pop(idx)
                             st.rerun()
 
+                        # Coordonnées de la zone
                         z1, z2, z3, z4 = st.columns(4)
                         ax = z1.slider("Gauche %", 0, 95, int(act["x"]), key=f"ax_{file_id}_{i}_{idx}")
                         ay = z2.slider("Haut %", 0, 95, int(act["y"]), key=f"ay_{file_id}_{i}_{idx}")
@@ -672,14 +782,13 @@ if uploaded:
                         updated_actions.append({
                             "style": PRO_CALLOUT_STYLES[chosen_st],
                             "color": chosen_col,
-                            "start": t_start,
-                            "end": t_end,
+                            "trigger_phrase": trigger_phrase,
+                            "duration_mode": DURATION_MODES[chosen_dur_mode],
                             "x": ax, "y": ay, "w": aw, "h": ah,
                         })
 
                 st.session_state[actions_key] = updated_actions
 
-            # Aperçu temps réel sur la miniature avec toutes les étapes numérotées
             preview_img = render_multi_preview(img, updated_actions)
             c_img.image(preview_img, caption=f"Diapo {i + 1} (aperçu des zones)", use_container_width=True)
 
