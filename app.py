@@ -1,10 +1,8 @@
 """
 PPT2Video Studio - Création de vidéos de formation professionnelles depuis PPTX/PDF.
-Synchronisation intelligente au mot près :
-- Récupération native des timestamps exacts chaque mot via edge-tts
-- Déclenchement des mises en avant directement sur un mot ou une phrase de la voix off
+- Sélection visuelle directe à la souris sur la slide (streamlit-drawable-canvas)
+- Synchronisation au mot près sur la voix off (edge-tts WordBoundary)
 - Effets Motion Design haute qualité (Spotlight doux, Carte Loupe, Surlignage, Soulignement, Badges)
-- Mouvements de caméra fluides, transitions xfade & présentatrice en médaillon
 """
 
 import asyncio
@@ -24,6 +22,7 @@ import requests
 import streamlit as st
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from pptx import Presentation
+from streamlit_drawable_canvas import st_canvas
 
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
 
@@ -240,19 +239,45 @@ def generate_callout_overlay(base_1080p: Image.Image, action: dict, step_idx: in
     return layer
 
 
-def render_multi_preview(slide_path: Path, actions: list[dict]) -> Image.Image:
+def build_canvas_background(slide_path: Path, actions: list[dict], active_idx: int | None, width_px: int, height_px: int) -> Image.Image:
+    """Prépare le fond du canvas en affichant déjà les autres zones enregistrées sur la slide."""
     canvas = prepare_base_1080p(slide_path)
-    for idx, act in enumerate(actions, start=1):
-        overlay = generate_callout_overlay(canvas, act, idx)
+    for idx, act in enumerate(actions):
+        if idx == active_idx:
+            continue  # La zone en cours d'édition est gérée directement par le rectangle interactif du canvas
+        overlay = generate_callout_overlay(canvas, act, idx + 1)
         canvas = Image.alpha_composite(canvas, overlay)
-    return canvas
+    return canvas.resize((width_px, height_px), Image.Resampling.LANCZOS).convert("RGB")
+
+
+def actions_to_initial_drawing(actions: list[dict], active_idx: int | None, canvas_w: int, canvas_h: int) -> dict:
+    """Injecte le rectangle de l'étape sélectionnée dans le canvas pour pouvoir le déplacer/redimensionner à la souris."""
+    if active_idx is None or active_idx >= len(actions):
+        return {"version": "4.4.0", "objects": []}
+    act = actions[active_idx]
+    return {
+        "version": "4.4.0",
+        "objects": [
+            {
+                "type": "rect",
+                "left": (act["x"] / 100.0) * canvas_w,
+                "top": (act["y"] / 100.0) * canvas_h,
+                "width": (act["w"] / 100.0) * canvas_w,
+                "height": (act["h"] / 100.0) * canvas_h,
+                "scaleX": 1.0,
+                "scaleY": 1.0,
+                "fill": "rgba(37, 99, 235, 0.18)",
+                "stroke": "#2563EB",
+                "strokeWidth": 3,
+            }
+        ],
+    }
 
 
 # --------------------------------------------------------------------------
-# 3. Synthèse Vocale + Extraction des Timestamps Exactes par Mot (Edge-TTS)
+# 3. Synthèse Vocale + Timestamps Exactes par Mot
 # --------------------------------------------------------------------------
 async def _tts_with_timings(text: str, voice: str, rate: str, out_path: Path) -> list[dict]:
-    """Génère le MP3 et retourne la liste exacte des mots avec leur temps de début/fin en secondes."""
     communicate = edge_tts.Communicate(text, voice, rate=rate)
     word_timings = []
     with open(out_path, "wb") as audio_file:
@@ -260,7 +285,6 @@ async def _tts_with_timings(text: str, voice: str, rate: str, out_path: Path) ->
             if chunk["type"] == "audio":
                 audio_file.write(chunk["data"])
             elif chunk["type"] == "WordBoundary":
-                # Edge-TTS fournit offset et duration en unités de 100 nanosecondes
                 start_sec = chunk["offset"] / 10_000_000.0
                 dur_sec = chunk["duration"] / 10_000_000.0
                 word_timings.append({
@@ -280,11 +304,9 @@ def _normalize(s: str) -> str:
 
 
 def resolve_action_timings(actions: list[dict], word_timings: list[dict], slide_duration: float) -> list[dict]:
-    """Convertit les déclencheurs textuels en secondes exactes à partir des word_timings."""
     if not actions:
         return []
 
-    # 1. Trouver le timestamp de début exact pour chaque action
     resolved = []
     norm_words = [_normalize(w["word"]) for w in word_timings]
 
@@ -297,13 +319,11 @@ def resolve_action_timings(actions: list[dict], word_timings: list[dict], slide_
             n_tok = len(trigger_tokens)
             found_idx = None
 
-            # Recherche de la séquence exacte de mots dans le flux audio
             for i in range(len(norm_words) - n_tok + 1):
                 if norm_words[i : i + n_tok] == trigger_tokens:
                     found_idx = i
                     break
 
-            # Fallback : recherche du premier mot correspondant si la phrase a été légèrement modifiée
             if found_idx is None and trigger_tokens:
                 for i, nw in enumerate(norm_words):
                     if trigger_tokens[0] in nw:
@@ -311,20 +331,16 @@ def resolve_action_timings(actions: list[dict], word_timings: list[dict], slide_
                         break
 
             if found_idx is not None:
-                # Léger décalage de -0.15s pour que l'effet visuel accompagne l'attaque de la voix
                 start_sec = max(0.0, word_timings[found_idx]["start"] - 0.15)
             else:
-                # Répartition proportionnelle de secours si introuvable
                 start_sec = (idx / max(1, len(actions))) * (slide_duration * 0.8)
         else:
             start_sec = 0.2
 
         resolved.append({**act, "resolved_start": start_sec})
 
-    # Tri chronologique selon l'ordre d'apparition dans la phrase
     resolved.sort(key=lambda a: a["resolved_start"])
 
-    # 2. Calculer le timestamp de fin selon le mode choisi
     for idx, act in enumerate(resolved):
         mode = act.get("duration_mode", "until_next")
         s = act["resolved_start"]
@@ -334,7 +350,7 @@ def resolve_action_timings(actions: list[dict], word_timings: list[dict], slide_
             e = min(slide_duration, s + 3.0)
         elif mode == "fixed_5":
             e = min(slide_duration, s + 5.0)
-        else:  # until_end ou dernière étape de until_next
+        else:
             e = slide_duration
 
         act["start"] = s
@@ -427,8 +443,6 @@ def build_segment(
 ) -> float:
     duration = (get_duration(audio) + pause) if audio is not None else silent_duration
     vf_slide = build_camera_filter(effect_code, duration)
-
-    # Conversion automatique des mots déclencheurs en timestamps exacts
     actions = resolve_action_timings(raw_actions, word_timings, duration)
 
     inputs = ["-loop", "1", "-framerate", "25", "-t", f"{duration:.3f}", "-i", str(image)]
@@ -610,27 +624,20 @@ def generate_video(
     return final
 
 
-# --------------------------------------------------------------------------
-# 5. Utilitaires d'aide à la sélection textuelle dans l'interface
-# --------------------------------------------------------------------------
 def extract_phrase_suggestions(script_text: str) -> list[str]:
-    """Découpe le texte en morceaux de phrases naturels pour faciliter la sélection en 1 clic."""
     if not script_text.strip():
         return []
-    # Découpage sur ponctuation forte ou virgules
     chunks = [c.strip() for c in re.split(r"[.!?;:\n]+|,\s+", script_text) if c.strip()]
     suggestions = ["Dès le début de la diapo"]
     for c in chunks:
-        words = c.split()
-        # On garde les 4 premiers mots comme repère clair
-        snippet = " ".join(words[:5])
+        snippet = " ".join(c.split()[:5])
         if snippet not in suggestions:
             suggestions.append(snippet)
     return suggestions
 
 
 # --------------------------------------------------------------------------
-# 6. Interface Streamlit
+# 5. Interface Streamlit avec Sélection Visuelle Interactive à la Souris
 # --------------------------------------------------------------------------
 st.set_page_config(page_title="PPT → Vidéo Studio", page_icon="🎬", layout="wide")
 st.title("🎬 Studio PPT → Vidéo de Formation")
@@ -679,13 +686,16 @@ if uploaded:
     workdir = st.session_state["workdir"]
 
     slide_configs = []
+    CANVAS_W, CANVAS_H = 560, 315  # Format 16:9 exact pour le tracé à la souris
+
     for i, img in enumerate(images):
         actions_key = f"actions_{file_id}_{i}"
         if actions_key not in st.session_state:
             st.session_state[actions_key] = []
+        actions_list = st.session_state[actions_key]
 
         with st.container(border=True):
-            c_img, c_ctrl = st.columns([1.1, 2])
+            c_img, c_ctrl = st.columns([1.25, 1.75])
 
             with c_ctrl:
                 # Ligne 1 : Caméra & Transition
@@ -713,50 +723,54 @@ if uploaded:
                 script_txt = st.text_area(
                     f"🎙️ Texte voix off — Diapo {i + 1}",
                     key=f"script_{file_id}_{i}",
-                    height=115,
+                    height=105,
                 )
 
-                # Ligne 3 : Déclencheurs synchronisés sur le texte
+                # Ligne 3 : Gestion des étapes synchronisées au texte
                 st.markdown("**🎯 Mises en avant synchronisées sur le texte**")
                 suggestions = extract_phrase_suggestions(script_txt)
 
-                if st.button("➕ Ajouter une mise en avant sur un passage", key=f"add_act_{file_id}_{i}"):
-                    default_trig = suggestions[min(len(st.session_state[actions_key]) + 1, len(suggestions) - 1)] if suggestions else ""
-                    st.session_state[actions_key].append({
+                if st.button("➕ Ajouter une mise en avant", key=f"add_act_{file_id}_{i}"):
+                    default_trig = (
+                        suggestions[min(len(actions_list) + 1, len(suggestions) - 1)] if suggestions else ""
+                    )
+                    actions_list.append({
                         "style": "spotlight_soft",
                         "color": "Bleu Corporate (#2563EB)",
                         "trigger_phrase": default_trig,
                         "duration_mode": "until_next",
-                        "x": 15, "y": 25, "w": 70, "h": 20,
+                        "x": 20.0, "y": 30.0, "w": 60.0, "h": 20.0,
                     })
+                    st.session_state[f"active_step_{file_id}_{i}"] = len(actions_list) - 1
                     st.rerun()
 
                 updated_actions = []
-                for idx, act in enumerate(st.session_state[actions_key]):
+                for idx, act in enumerate(actions_list):
                     title_preview = act.get("trigger_phrase") or "Début de diapo"
                     with st.expander(f"Étape {idx + 1} — Quand la voix dit : « {title_preview} »", expanded=True):
-                        # Choix du passage déclencheur (liste rapide ou saisie libre d'un mot exact)
                         t_col1, t_col2 = st.columns([1.4, 1.6])
                         pick_options = ["✍️ Saisir un mot / passage exact..."] + suggestions
                         picked = t_col1.selectbox(
-                            "Choisir un segment de phrase",
+                            "Segment déclencheur",
                             pick_options,
                             index=pick_options.index(act["trigger_phrase"]) if act.get("trigger_phrase") in pick_options else 0,
                             key=f"pick_{file_id}_{i}_{idx}",
                         )
-                        custom_val = "" if picked == "Dès le début de la diapo" else (picked if picked != "✍️ Saisir un mot / passage exact..." else act.get("trigger_phrase", ""))
+                        custom_val = (
+                            "" if picked == "Dès le début de la diapo"
+                            else (picked if picked != "✍️ Saisir un mot / passage exact..." else act.get("trigger_phrase", ""))
+                        )
                         trigger_phrase = t_col2.text_input(
-                            "Mot ou groupe de mots déclencheur",
+                            "Mot ou groupe de mots exact",
                             value=custom_val,
                             placeholder="Ex: équipement de protection",
                             key=f"trig_{file_id}_{i}_{idx}",
                         )
 
-                        # Style, couleur, durée et suppression
                         r2_c1, r2_c2, r2_c3, r2_c4 = st.columns([2, 1.4, 1.8, 0.4])
                         style_labels = list(PRO_CALLOUT_STYLES.keys())
                         cur_style_idx = list(PRO_CALLOUT_STYLES.values()).index(act["style"])
-                        chosen_st = r2_c1.selectbox("Effet visuel", style_labels, index=cur_style_idx, key=f"st_{file_id}_{i}_{idx}")
+                        chosen_st = r2_c1.selectbox("Effet", style_labels, index=cur_style_idx, key=f"st_{file_id}_{i}_{idx}")
 
                         chosen_col = r2_c2.selectbox(
                             "Couleur", list(ACCENT_COLORS.keys()),
@@ -769,28 +783,73 @@ if uploaded:
                         chosen_dur_mode = r2_c3.selectbox("Maintien", dur_labels, index=cur_dur_idx, key=f"dm_{file_id}_{i}_{idx}")
 
                         if r2_c4.button("🗑️", key=f"del_{file_id}_{i}_{idx}", help="Supprimer"):
-                            st.session_state[actions_key].pop(idx)
+                            actions_list.pop(idx)
                             st.rerun()
 
-                        # Coordonnées de la zone
-                        z1, z2, z3, z4 = st.columns(4)
-                        ax = z1.slider("Gauche %", 0, 95, int(act["x"]), key=f"ax_{file_id}_{i}_{idx}")
-                        ay = z2.slider("Haut %", 0, 95, int(act["y"]), key=f"ay_{file_id}_{i}_{idx}")
-                        aw = z3.slider("Largeur %", 5, 100, int(act["w"]), key=f"aw_{file_id}_{i}_{idx}")
-                        ah = z4.slider("Hauteur %", 3, 100, int(act["h"]), key=f"ah_{file_id}_{i}_{idx}")
-
                         updated_actions.append({
+                            **act,
                             "style": PRO_CALLOUT_STYLES[chosen_st],
                             "color": chosen_col,
                             "trigger_phrase": trigger_phrase,
                             "duration_mode": DURATION_MODES[chosen_dur_mode],
-                            "x": ax, "y": ay, "w": aw, "h": ah,
                         })
 
                 st.session_state[actions_key] = updated_actions
 
-            preview_img = render_multi_preview(img, updated_actions)
-            c_img.image(preview_img, caption=f"Diapo {i + 1} (aperçu des zones)", use_container_width=True)
+            # Colonne de gauche : Zone interactive pour tracer/déplacer le cadre à la souris
+            with c_img:
+                st.markdown(f"**Diapo {i + 1}**")
+                if updated_actions:
+                    step_labels = [f"Étape {k + 1}" for k in range(len(updated_actions))]
+                    active_idx = st.radio(
+                        "Sélectionne l'étape à tracer / ajuster sur l'image :",
+                        options=list(range(len(updated_actions))),
+                        format_func=lambda k: step_labels[k],
+                        horizontal=True,
+                        key=f"active_step_{file_id}_{i}",
+                    )
+                    draw_mode = st.radio(
+                        "Outil souris :",
+                        options=["rect", "transform"],
+                        format_func=lambda m: "✏️ Tracer un rectangle" if m == "rect" else "✋ Déplacer / Redimensionner",
+                        horizontal=True,
+                        key=f"mode_{file_id}_{i}",
+                    )
+
+                    bg_pil = build_canvas_background(img, updated_actions, active_idx, CANVAS_W, CANVAS_H)
+                    init_json = actions_to_initial_drawing(updated_actions, active_idx, CANVAS_W, CANVAS_H)
+
+                    canvas_res = st_canvas(
+                        fill_color="rgba(37, 99, 235, 0.18)",
+                        stroke_width=3,
+                        stroke_color="#2563EB",
+                        background_image=bg_pil,
+                        initial_drawing=init_json,
+                        update_streamlit=True,
+                        height=CANVAS_H,
+                        width=CANVAS_W,
+                        drawing_mode=draw_mode,
+                        key=f"canvas_{file_id}_{i}_{active_idx}_{len(updated_actions)}",
+                    )
+
+                    # Lecture directe du rectangle tracé ou déplacé par l'utilisateur
+                    if canvas_res.json_data is not None:
+                        objs = canvas_res.json_data.get("objects", [])
+                        if objs:
+                            last_obj = objs[-1]  # Si l'utilisateur trace un nouveau rectangle, on prend le dernier
+                            raw_x = float(last_obj.get("left", 0))
+                            raw_y = float(last_obj.get("top", 0))
+                            raw_w = float(last_obj.get("width", 50)) * float(last_obj.get("scaleX", 1.0))
+                            raw_h = float(last_obj.get("height", 30)) * float(last_obj.get("scaleY", 1.0))
+
+                            updated_actions[active_idx]["x"] = max(0.0, min(98.0, (raw_x / CANVAS_W) * 100.0))
+                            updated_actions[active_idx]["y"] = max(0.0, min(98.0, (raw_y / CANVAS_H) * 100.0))
+                            updated_actions[active_idx]["w"] = max(2.0, min(100.0, (raw_w / CANVAS_W) * 100.0))
+                            updated_actions[active_idx]["h"] = max(2.0, min(100.0, (raw_h / CANVAS_H) * 100.0))
+                            st.session_state[actions_key] = updated_actions
+                else:
+                    st.image(str(img), use_container_width=True)
+                    st.caption("Clique sur « ➕ Ajouter une mise en avant » à droite pour entourer un élément à la souris.")
 
             slide_configs.append({
                 "script": script_txt,
