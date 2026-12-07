@@ -4,5 +4,4 @@ python-pptx
 edge-tts
 imageio-ffmpeg
 pillow
-requests
-streamlit-drawable-canvas
+gtts
