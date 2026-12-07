@@ -672,7 +672,8 @@ if not S or S["file_id"] != file_id:
     S = {"file_id": file_id, "workdir": workdir, "images": images, "scripts": scripts, "zones": zones,
          "steps": [[] for _ in images], "voice": {}, "rot": 0}
     st.session_state["S"] = S
-    st.session_state["cur"] = 0
+    st.session_state["slide"] = 0
+    st.session_state.pop("nav_sel", None)
     st.session_state.pop("video", None)
 if photo is not None:
     pp = S["workdir"] / f"presenter_{photo.name}"
@@ -680,11 +681,31 @@ if photo is not None:
     G["presenter"] = pp
 
 n = len(S["images"])
-st.session_state.setdefault("cur", 0)
+if n == 0:
+    st.error("Aucune diapo n'a été détectée dans ce fichier.")
+    st.stop()
+
+
+def clamp(v):
+    try:
+        v = int(v)
+    except Exception:
+        v = 0
+    return max(0, min(n - 1, v))
+
+
+cur = clamp(st.session_state.get("slide", 0))
+st.session_state["slide"] = cur
 
 
 def go(delta):
-    st.session_state["cur"] = max(0, min(n - 1, st.session_state["cur"] + delta))
+    new = clamp(st.session_state.get("slide", 0) + delta)
+    st.session_state["slide"] = new
+    st.session_state["nav_sel"] = new
+
+
+def jump():
+    st.session_state["slide"] = clamp(st.session_state.get("nav_sel", 0))
 
 
 # ---- ② barre de navigation ----
@@ -696,13 +717,13 @@ if top[0].button("✨ Auto : toutes les diapos", use_container_width=True,
         clear_widgets(k)
     st.toast("Mises en avant placées : vérifie diapo par diapo.", icon="✨")
 nav = st.columns([1.3, 6, 1.3])
-nav[0].button("◀ Précédente", on_click=go, args=(-1,), disabled=st.session_state["cur"] == 0, use_container_width=True)
-nav[2].button("Suivante ▶", on_click=go, args=(1,), disabled=st.session_state["cur"] >= n - 1, use_container_width=True)
-nav[1].selectbox("Diapo", list(range(n)), key="cur", label_visibility="collapsed",
+nav[0].button("◀ Précédente", on_click=go, args=(-1,), disabled=cur == 0, use_container_width=True)
+nav[2].button("Suivante ▶", on_click=go, args=(1,), disabled=cur >= n - 1, use_container_width=True)
+nav[1].selectbox("Diapo", list(range(n)), index=cur, key="nav_sel", on_change=jump, label_visibility="collapsed",
                  format_func=lambda k: f"Diapo {k + 1} / {n}   ·   {len(S['steps'][k])} mise(s) en avant"
                  + ("   ·   sans voix" if not S["scripts"][k].strip() else ""))
 
-i = st.session_state["cur"]
+i = cur
 zones, steps = S["zones"][i], S["steps"][i]
 left, right = st.columns([1.15, 1])
 
@@ -754,8 +775,9 @@ with right:
             s["style"] = STYLES[c[2].selectbox("Effet", names, index=names.index(cur_name), key=f"w{i}_s{idx}")]
             if s["zone"] == FREE_ZONE:
                 x, y, w, h_ = s["rect"]
-                xr = st.slider("Position horizontale (%)", 0, 100, (int(x), int(min(100, x + w))), key=f"w{i}_x{idx}")
-                yr = st.slider("Position verticale (%)", 0, 100, (int(y), int(min(100, y + h_))), key=f"w{i}_y{idx}")
+                x0, y0 = max(0, min(99, int(x))), max(0, min(99, int(y)))
+                xr = st.slider("Position horizontale (%)", 0, 100, (x0, max(x0 + 1, min(100, int(x + w)))), key=f"w{i}_x{idx}")
+                yr = st.slider("Position verticale (%)", 0, 100, (y0, max(y0 + 1, min(100, int(y + h_)))), key=f"w{i}_y{idx}")
                 s["rect"] = [float(xr[0]), float(yr[0]), float(max(2, xr[1] - xr[0])), float(max(2, yr[1] - yr[0]))]
             with st.expander("Options"):
                 o = st.columns(2)
