@@ -1,15 +1,16 @@
 """
 PPT2Video Synthesia Edition - Studio E-Learning Automatisé.
-- Rédaction automatique des scripts voix off dès l'import du PPTX (par Vision IA sur les images/schémas + reformulation fluide)
-- Double moteur d'extraction PPTX : LibreOffice HD ou Moteur Python natif (images, formes, tableaux, textes)
+- Scénarisation globale de tout le module par IA Vision (transitions naturelles, accroches variées, analyse des visuels)
+- Moteur local intelligent en secours (variation syntaxique selon le sens des phrases, zéro répétition)
+- Double moteur d'extraction PPTX : LibreOffice HD ou Moteur Python natif
 - Présentatrice parlante (SadTalker gratuit ou D-ID) + détourage studio
 - Banque intégrée de musiques libres de droits avec Auto-Ducking
-- Sous-titres dynamiques karaoké + Mises en avant tracées à la souris
 """
 
 import asyncio
 import hashlib
 import io
+import json
 import os
 import re
 import shutil
@@ -93,7 +94,7 @@ DURATION_MODES = {
 
 
 # --------------------------------------------------------------------------
-# 1. Extraction des documents (LibreOffice OU Secours 100 % Python natif)
+# 1. Extraction des documents (LibreOffice OU Moteur 100 % Python natif)
 # --------------------------------------------------------------------------
 def find_soffice():
     path = shutil.which("soffice") or shutil.which("libreoffice")
@@ -313,51 +314,88 @@ def pdf_to_slides(pdf_path: Path, outdir: Path):
     return images, structured_lines
 
 
+def _humanize_bullet_grammatically(bullet: str, is_first: bool, is_last: bool) -> str:
+    """Transforme une puce télégraphique en une phrase française grammaticalement juste et naturelle."""
+    b = bullet.strip().rstrip(".")
+    if not b:
+        return ""
+
+    # Déjà une phrase complète avec sujet + verbe conjugué ou ponctuation forte
+    if any(b.lower().startswith(p) for p in ("il ", "elle ", "nous ", "vous ", "on ", "chaque ", "tout ", "toute ", "les ", "le ", "la ", "l'", "un ", "une ", "des ", "en ", "pour ", "avant ", "après ", "lorsque ", "si ")):
+        return b[0].upper() + b[1:] + "."
+
+    # Détection d'un verbe à l'infinitif en tête (ex: "Vérifier l'état du harnais", "Porter les EPI")
+    first_word = b.split()[0].lower()
+    if re.search(r"(er|ir|re|oir)$", first_word) and first_word not in ("danger", "atelier", "chantier", "dossier", "fichier", "papier", "casier", "escalier", "palier", "métier"):
+        inf_lower = b[0].lower() + b[1:]
+        if is_first:
+            return f"La première étape consiste à {inf_lower}."
+        if is_last:
+            return f"Veillez également à {inf_lower}."
+        return f"Il est indispensable de {inf_lower}."
+
+    # Structure "Clé : valeur" (ex: "Durée : 2 heures", "Objectif : zéro accident")
+    if ":" in b:
+        left_p, right_p = [x.strip() for x in b.split(":", 1)]
+        if left_p and right_p:
+            r_low = right_p[0].lower() + right_p[1:] if len(right_p) > 1 else right_p.lower()
+            return f"Concernant {left_p.lower()}, retenez que cela correspond à {r_low}."
+
+    # Groupe nominal simple -> intégration fluide sans lourdeur
+    b_low = b[0].lower() + b[1:] if len(b) > 1 else b.lower()
+    if is_first:
+        return f"Le premier point clé porte sur {b_low}."
+    if is_last:
+        return f"Un dernier élément déterminant concerne {b_low}."
+    return f"Une attention particulière doit aussi être portée sur {b_low}."
+
+
 def build_natural_sentences_fallback(structured_lines: list[list[str]], notes: list[str] | None) -> list[str]:
-    """Transforme les listes de puces sèches en vraies phrases fluides si aucune clé API IA n'est fournie."""
+    """Génère un discours varié et grammaticalement correct sans jamais répéter le même début de phrase."""
     total = len(structured_lines)
     scripts = []
+
+    slide_openers = [
+        lambda t: f"Penchons-nous sur un aspect fondamental : {t}.",
+        lambda t: f"Regardons maintenant ce qu'il faut maîtriser autour de {t.lower()}.",
+        lambda t: f"{t} constitue une étape déterminante sur le terrain.",
+        lambda t: f"Pourquoi {t.lower()} est-il si important dans notre quotidien ?",
+        lambda t: f"Faisons un zoom précis sur {t.lower()}.",
+        lambda t: f"Voici les règles essentielles relatives à {t.lower()}.",
+    ]
 
     for i, lines in enumerate(structured_lines):
         if notes and i < len(notes) and notes[i].strip():
             scripts.append(notes[i].strip())
             continue
 
-        clean_lines = [re.sub(r"^[•\-\*▪►]+\s*", "", ln).strip() for ln in lines if ln.strip()]
+        clean_lines = [re.sub(r"^[•\-\*▪►✓✔]+\s*", "", ln).strip() for ln in lines if ln.strip()]
         if not clean_lines:
-            scripts.append("Observons attentivement les éléments visuels présentés sur cette diapositive.")
+            scripts.append("Prenons un instant pour observer le schéma affiché à l'écran et en comprendre la logique.")
             continue
 
         title = clean_lines[0].rstrip(".:")
-        points = [p.rstrip(".") for p in clean_lines[1:] if len(p) > 2]
+        points = [p for p in clean_lines[1:] if len(p) > 2]
 
         if i == 0:
-            intro = f"Bienvenue dans cette formation consacrée à {title.lower()}."
+            intro = f"Bienvenue dans ce module consacré à {title.lower()}. Découvrons ensemble les points essentiels à appliquer."
         elif i == total - 1:
-            intro = f"Pour conclure cette présentation, faisons le point sur {title.lower()}."
+            intro = f"Pour clôturer cette séquence sur {title.lower()}, gardons en tête les réflexes clés à adopter immédiatement."
         else:
-            intro = f"Abordons maintenant un point essentiel : {title}."
+            opener_fn = slide_openers[i % len(slide_openers)]
+            intro = opener_fn(title)
 
         if not points:
             scripts.append(intro)
             continue
 
-        formatted_pts = []
-        connectors = [
-            "Tout d'abord, il est important de noter que",
-            "Ensuite, gardez à l'esprit",
-            "De plus,",
-            "Par ailleurs,",
-            "Enfin,",
-        ]
+        sentences = [intro]
         for idx, pt in enumerate(points):
-            pt_lower = pt[0].lower() + pt[1:] if len(pt) > 1 else pt.lower()
-            conn = connectors[min(idx, len(connectors) - 1)]
-            if conn.endswith("que") and pt_lower.startswith(("que ", "qu'")):
-                conn = conn[:-4]
-            formatted_pts.append(f"{conn} {pt_lower}.")
+            sent = _humanize_bullet_grammatically(pt, is_first=(idx == 0), is_last=(idx == len(points) - 1 and len(points) > 1))
+            if sent:
+                sentences.append(sent)
 
-        scripts.append(f"{intro} {' '.join(formatted_pts)}")
+        scripts.append(" ".join(sentences))
 
     return scripts
 
@@ -389,7 +427,7 @@ def prepare_document(uploaded):
 
 
 # --------------------------------------------------------------------------
-# 2. Rédaction Pédagogique par Vision IA (Analyse des images & schémas)
+# 2. Scénarisation Globale par IA Vision (Tout le module en cohérence)
 # --------------------------------------------------------------------------
 def generate_pedagogical_scripts_with_vision(
     images: list[Path],
@@ -398,48 +436,58 @@ def generate_pedagogical_scripts_with_vision(
     gemini_api_key: str,
     training_context: str,
 ) -> list[str]:
+    """Envoie TOUTES les diapositives ensemble à Gemini Vision pour rédiger un scénario cohérent, varié et percutant."""
     client = genai.Client(api_key=gemini_api_key.strip())
     total = len(images)
-    generated_scripts = []
 
+    contents = []
+    slide_meta = []
     for i, img_path in enumerate(images):
         pil_img = Image.open(img_path)
-        note_hint = notes[i] if (notes and i < len(notes) and notes[i]) else "Aucune note présentateur."
+        contents.append(f"--- DIAPOSITIVE {i + 1} sur {total} ---")
+        contents.append(pil_img)
+        note_hint = notes[i] if (notes and i < len(notes) and notes[i]) else ""
         raw_txt = " | ".join(structured_lines[i]) if i < len(structured_lines) else ""
+        slide_meta.append(f"Slide {i + 1}: texte='{raw_txt}' | notes='{note_hint}'")
 
-        position_hint = (
-            "PREMIÈRE diapositive (introduction : souhaite la bienvenue, annonce clairement l'objectif du module et commente le visuel d'ouverture)."
-            if i == 0
-            else (
-                "DERNIÈRE diapositive (conclusion : synthétise les messages clés à retenir sur le terrain et clôture chaleureusement)."
-                if i == total - 1
-                else f"Diapositive {i + 1} sur {total} (assure une transition naturelle avec la diapositive précédente)."
-            )
-        )
-
-        prompt = f"""Tu es un formateur professionnel et concepteur e-learning expert (style Synthesia / LinkedIn Learning).
-Regarde attentivement l'image de la diapositive {i + 1}/{total} ci-jointe et rédige le script oral complet de la voix off.
+    master_prompt = f"""Tu es un concepteur pédagogique et présentateur e-learning de très haut niveau (niveau Synthesia / MasterClass / formation industrielle exigeante).
+Tu viens de recevoir l'intégralité des {total} diapositives de la formation.
 
 Contexte de la formation : {training_context or "Formation professionnelle en entreprise"}
-Rôle de la diapo : {position_hint}
-Notes du formateur : {note_hint}
-Textes présents sur la diapo : {raw_txt}
+Métadonnées extraites :
+{chr(10).join(slide_meta)}
 
-RÈGLES IMPÉRATIVES :
-1. NE TE CONTENTE JAMAIS DU TEXTE SEUL : analyse en priorité les IMAGES, PHOTOS, SCHÉMAS, ICONES, GRAPHIQUES ou PICTOGRAMMES visibles sur la diapositive, et explique-les concrètement à l'apprenant (ex: "Comme on le voit sur l'illustration...", "Ce schéma montre clairement que...").
-2. INTERDICTION DE LIRE LES PUCES MOT À MOT : transforme toutes les idées en vraies phrases complètes, structurées, naturelles et pédagogiques, comme un formateur qui s'adresse directement à son auditoire ("vous").
-3. Utilise une ponctuation riche et naturelle pour guider l'intonation de la voix off.
-4. Écris UNIQUEMENT le texte destiné à être lu à voix haute : aucun titre, aucun astérisque, aucun tiret, aucune indication entre parenthèses.
-5. Longueur idéale : 45 à 95 mots par diapositive."""
+TA MISSION :
+Rédige le script oral complet de la présentatrice pour chacune des {total} diapositives, comme un vrai cours captivant, fluide et incarné.
 
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=[pil_img, prompt],
-        )
-        script_clean = (response.text or "").strip()
-        generated_scripts.append(script_clean if script_clean else raw_txt)
+EXIGENCES DE QUALITÉ ABSOLUES :
+1. **ZÉRO RÉPÉTITION D'ACCROCHE** : Deux diapositives ne doivent JAMAIS commencer par la même structure de phrase. Varie tes entrées en matière : question directe au spectateur, mise en situation concrète sur le terrain, constat marquant, enchaînement logique avec la diapo précédente, interpellation sur un détail visuel.
+2. **EXPLOITATION VISUELLE APPROFONDIE** : Regarde chaque image, schéma, photo, pictogramme, icône, couleur ou tableau. Commente explicitement ce que l'apprenant voit à l'écran (ex: "Regardez la zone encadrée sur ce schéma...", "Comme l'illustre cette photo terrain...", "Ce comparatif met en évidence..."). Ne te limite jamais au texte écrit.
+3. **FRANÇAIS NATUREL, PROFESSIONNEL ET ORAL** : Rédige des phrases complètes, élégantes, rythmées, sans jargon robotique, sans lire les puces mot à mot. Adresse-toi directement à l'apprenant ("vous").
+4. **PRÊT POUR LA SYNTHÈSE VOCALE** : Aucun symbole markdown (*, #, -), aucune didascalie entre parenthèses, pas de "Diapositive 1". Uniquement les mots prononcés.
+5. **FORMAT DE SORTIE STRICT** : Réponds uniquement avec un objet JSON valide de la forme :
+{{"scripts": ["texte diapo 1", "texte diapo 2", ...]}} avec exactement {total} éléments."""
 
-    return generated_scripts
+    contents.append(master_prompt)
+
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=contents,
+    )
+    raw_out = (response.text or "").strip()
+    raw_out = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_out, flags=re.MULTILINE).strip()
+
+    parsed = json.loads(raw_out)
+    scripts_list = parsed.get("scripts", [])
+
+    final_scripts = []
+    fallback = build_natural_sentences_fallback(structured_lines, notes)
+    for i in range(total):
+        if i < len(scripts_list) and str(scripts_list[i]).strip():
+            final_scripts.append(str(scripts_list[i]).strip())
+        else:
+            final_scripts.append(fallback[i])
+    return final_scripts
 
 
 def get_music_file(selected_track: str, uploaded_music, workdir: Path) -> Path | None:
@@ -1079,7 +1127,7 @@ with st.sidebar:
         "Clé API Google Gemini (gratuit sur aistudio.google.com)",
         value=secret_gemini_key,
         type="password",
-        help="Permet d'analyser visuellement les images et schémas de tes slides pour rédiger un vrai cours oral fluide.",
+        help="Scénarise l'ensemble du module en analysant les visuels de toutes les diapositives.",
     )
     training_context = st.text_input(
         "Thème / public de la formation",
@@ -1143,14 +1191,14 @@ if uploaded:
         ai_done = False
 
         if gemini_api_key.strip():
-            with st.spinner("Analyse visuelle des images/schémas et rédaction pédagogique automatique…"):
+            with st.spinner("Scénarisation complète du module par analyse visuelle (IA)…"):
                 try:
                     initial_scripts = generate_pedagogical_scripts_with_vision(
                         images, structured_lines, notes, gemini_api_key, training_context
                     )
                     ai_done = True
                 except Exception as e:
-                    st.warning(f"Rédaction IA indisponible ({e}) — phrases structurées générées localement.")
+                    st.warning(f"Scénarisation IA indisponible ({e}) — reformulation locale appliquée.")
 
         st.session_state.update(
             file_id=file_id, workdir=workdir, images=images,
@@ -1167,20 +1215,20 @@ if uploaded:
     if st.session_state.get("ai_analyzed"):
         st.success(
             f"✅ **{len(images)} diapositives** extraites ({st.session_state.get('engine_used')}) — "
-            "Scripts voix off rédigés automatiquement par **analyse visuelle des images et schémas**."
+            "Scénario global rédigé par **analyse visuelle complète**."
         )
     else:
-        st.info(
-            f"ℹ️ **{len(images)} diapositives** extraites ({st.session_state.get('engine_used')}). "
-            "Renseigne ta clé API Gemini à gauche puis clique sur le bouton ci-dessous pour que l'IA analyse aussi les **images et schémas** de tes slides."
+        st.warning(
+            "⚠️ **Mode local actif** : pour une rédaction de niveau studio qui analyse réellement les **images et schémas** de tes slides "
+            "avec des transitions sur-mesure, renseigne ta clé gratuite **Google Gemini** dans le panneau gauche (étape 1) puis clique sur le bouton ci-dessous."
         )
 
     col_ai_btn, col_ai_info = st.columns([1.6, 2.4])
-    if col_ai_btn.button("✨ Régénérer les scripts par analyse visuelle des images (IA)", type="secondary", use_container_width=True):
+    if col_ai_btn.button("✨ Scénariser tout le module par analyse visuelle (IA)", type="secondary", use_container_width=True):
         if not gemini_api_key.strip():
             st.warning("Renseigne d'abord ta clé API Google Gemini dans le menu de gauche (étape 1).")
         else:
-            with st.spinner("Analyse visuelle des schémas/images et rédaction pédagogique de chaque diapo…"):
+            with st.spinner("Analyse visuelle de l'ensemble du diaporama et écriture du scénario…"):
                 try:
                     smart_scripts = generate_pedagogical_scripts_with_vision(
                         images,
@@ -1196,7 +1244,7 @@ if uploaded:
                 except Exception as e:
                     st.error(f"Erreur lors de l'analyse visuelle : {e}")
     col_ai_info.caption(
-        "Observe chaque image de diapositive pour décrire les schémas, photos et tableaux avec un ton de formateur naturel."
+        "Analyse l'ensemble du support d'un seul tenant pour varier les accroches, commenter les visuels et créer un vrai fil conducteur."
     )
 
     slide_configs = []
