@@ -1,72 +1,96 @@
 """
-Studio PPT -> Vidéo de formation (100 % gratuit)
-- Une diapo à la fois, mises en avant proposées automatiquement, aperçu vidéo d'une diapo en quelques secondes
-- Synchronisation sur la voix (edge-tts, avec voix de secours), effets en fondu : projecteur, loupe, surlignage...
+PPT2Video Synthesia Edition - Studio de création vidéo e-learning immersif.
+Fonctionnalités :
+- Présentatrice parlante (Lip-Sync via API gratuite HuggingFace/SadTalker ou D-ID) + détourage fond (rembg)
+- Musique de fond en boucle avec Auto-Ducking (baisse automatique quand la voix parle)
+- Sous-titres dynamiques synchronisés au mot près (karaoké corporate)
+- Barre de progression globale de la formation
+- Mises en avant Motion Design tracées à la souris et synchronisées sur le texte
 """
 
 import asyncio
 import hashlib
-import math
 import os
 import re
 import shutil
 import subprocess
 import tempfile
 import time
-import unicodedata
 from pathlib import Path
 
 import edge_tts
 import fitz  # PyMuPDF
 import imageio_ffmpeg
+import requests
 import streamlit as st
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from pptx import Presentation
+from rembg import remove as remove_bg
+from streamlit_drawable_canvas import st_canvas
 
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
-FPS, FADE = 25, 0.35
-START_LABEL = "Dès le début de la diapo"
-FREE_ZONE = -1
 
 VOICES = {
-    "Denise (femme)": "fr-FR-DeniseNeural",
-    "Eloise (femme)": "fr-FR-EloiseNeural",
-    "Vivienne (femme, naturelle)": "fr-FR-VivienneMultilingualNeural",
-    "Henri (homme)": "fr-FR-HenriNeural",
-    "Remy (homme, naturel)": "fr-FR-RemyMultilingualNeural",
+    "Denise (femme, France)": "fr-FR-DeniseNeural",
+    "Eloise (femme, France)": "fr-FR-EloiseNeural",
+    "Henri (homme, France)": "fr-FR-HenriNeural",
+    "Vivienne (femme, multilingue)": "fr-FR-VivienneMultilingualNeural",
+    "Remy (homme, multilingue)": "fr-FR-RemyMultilingualNeural",
 }
-QUALITY = {"Rapide (720p) : recommandé": (1280, 720), "HD (1080p) : plus long à générer": (1920, 1080)}
-STYLES = {
-    "Projecteur doux": "spotlight",
-    "Carte loupe": "card",
-    "Surlignage": "highlight",
-    "Soulignement": "underline",
-    "Pastille numérotée": "badge",
+
+CAMERA_EFFECTS = {
+    "Statique (recommandé avec des effets ciblés)": "static",
+    "Zoom avant lent (centre)": "zoom_in",
+    "Zoom arrière lent (centre)": "zoom_out",
+    "Panoramique gauche → droite": "pan_right",
+    "Panoramique droite → gauche": "pan_left",
 }
-STYLE_NAMES = {v: k for k, v in STYLES.items()}
-ACCENTS = {"Bleu": (37, 99, 235), "Orange": (234, 88, 12), "Vert": (22, 163, 74),
-           "Rouge": (220, 38, 38), "Jaune": (250, 204, 21)}
-TRANSITIONS = {"Aucune": "none", "Fondu enchaîné": "fade", "Dissolution": "dissolve",
-               "Glissement": "smoothleft", "Fondu au noir": "fadeblack"}
-PRESETS = {
-    "Sobre & professionnel": {"styles": ["spotlight", "underline"], "accent": "Bleu", "transition": "fade", "tdur": 0.6},
-    "Dynamique": {"styles": ["card", "highlight", "spotlight", "badge"], "accent": "Orange",
-                  "transition": "smoothleft", "tdur": 0.5},
-    "Minimal": {"styles": ["underline", "highlight"], "accent": "Bleu", "transition": "none", "tdur": 0.0},
+
+TRANSITIONS = {
+    "Fondu enchaîné (Fade)": "fade",
+    "Glissement fluide gauche (Smooth Left)": "smoothleft",
+    "Dissolution douce (Dissolve)": "dissolve",
+    "Ouverture circulaire (Circle Open)": "circleopen",
+    "Zoom avant transition (Zoom In)": "zoomin",
+    "Aucune (cut net)": "none",
 }
-DURATIONS = {"Auto (5 s maximum)": "auto", "Jusqu'à la fin de la diapo": "end", "3 secondes": "fixed3"}
+
+PRO_CALLOUT_STYLES = {
+    "Projecteur doux (Spotlight arrondi)": "spotlight_soft",
+    "Carte Loupe en relief (zoom + ombre)": "pop_card",
+    "Surlignage pastel (marqueur)": "highlighter",
+    "Soulignement élégant": "underline",
+    "Pastille numérotée (1, 2, 3...)": "badge",
+}
+
+ACCENT_COLORS = {
+    "Bleu Corporate (#2563EB)": (37, 99, 235),
+    "Orange Énergie (#EA580C)": (234, 88, 12),
+    "Vert Validation (#16A34A)": (22, 163, 74),
+    "Jaune Surligneur (#FACC15)": (250, 204, 21),
+    "Rouge Alerte (#DC2626)": (220, 38, 38),
+}
+
+DURATION_MODES = {
+    "Jusqu'à l'étape suivante (ou fin de diapo)": "until_next",
+    "Jusqu'à la fin de la diapo": "until_end",
+    "Pendant 3 secondes": "fixed_3",
+    "Pendant 5 secondes": "fixed_5",
+}
 
 
 # --------------------------------------------------------------------------
-# 1. Documents : conversion en images + zones de texte utiles
+# 1. Extraction des documents
 # --------------------------------------------------------------------------
 def find_soffice():
     path = shutil.which("soffice") or shutil.which("libreoffice")
     if path:
         return path
-    for c in [r"C:\Program Files\LibreOffice\program\soffice.exe",
-              r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
-              "/Applications/LibreOffice.app/Contents/MacOS/soffice"]:
+    for c in [
+        r"C:\Program Files\LibreOffice\program\soffice.exe",
+        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+        "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+    ]:
         if os.path.exists(c):
             return c
     return None
@@ -75,9 +99,11 @@ def find_soffice():
 def pptx_to_pdf(pptx_path: Path, outdir: Path) -> Path:
     soffice = find_soffice()
     if not soffice:
-        raise RuntimeError("LibreOffice n'est pas installé. Exporte ton PowerPoint en PDF et charge le PDF.")
-    subprocess.run([soffice, "--headless", "--convert-to", "pdf", "--outdir", str(outdir), str(pptx_path)],
-                   check=True, timeout=600, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        raise RuntimeError("LibreOffice n'est pas installé. Exporte ton PowerPoint en PDF et charge-le ici.")
+    subprocess.run(
+        [soffice, "--headless", "--convert-to", "pdf", "--outdir", str(outdir), str(pptx_path)],
+        check=True, timeout=600, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
     return outdir / (pptx_path.stem + ".pdf")
 
 
@@ -86,80 +112,25 @@ def read_pptx_notes(pptx_path: Path):
     return [s.notes_slide.notes_text_frame.text.strip() if s.has_notes_slide else "" for s in prs.slides]
 
 
-BULLET = re.compile(r"^\s*([•·▪●■◦○\-–—✓✔➢►]|\d+[.)])\s*")
-
-
-def page_items(page):
-    """Zones de texte utiles de la page (en points) : une par puce, sans titre ni pied de page."""
-    ph = page.rect.height
-    raw = []
-    for blk in page.get_text("dict")["blocks"]:
-        if blk.get("type") != 0 or not blk.get("lines"):
-            continue
-        lines = []
-        for ln in blk["lines"]:
-            t = " ".join("".join(s["text"] for s in ln["spans"]).split())
-            if t and ln["spans"]:
-                lines.append((t, ln["bbox"], max(s["size"] for s in ln["spans"])))
-        if lines:
-            raw.append(lines)
-    if not raw:
-        return []
-    max_size = max(s for lines in raw for _, _, s in lines)
-    items = []
-    for lines in raw:
-        n_bullets = sum(1 for t, _, _ in lines if BULLET.match(t))
-        groups = []
-        for t, bb, size in lines:
-            if n_bullets >= 2 and (BULLET.match(t) or not groups):
-                groups.append([[t], [bb], size])
-            elif groups and n_bullets >= 2:
-                groups[-1][0].append(t)
-                groups[-1][1].append(bb)
-            else:
-                if not groups:
-                    groups.append([[], [], size])
-                groups[0][0].append(t)
-                groups[0][1].append(bb)
-                groups[0][2] = max(groups[0][2], size)
-        for texts, bbs, size in groups:
-            items.append((min(b[0] for b in bbs), min(b[1] for b in bbs), max(b[2] for b in bbs),
-                          max(b[3] for b in bbs), " ".join(texts), size))
-    out = []
-    for x0, y0, x1, y1, txt, size in items:
-        if len(txt) < 3 or not re.search(r"[A-Za-zÀ-ÿ]{3}", txt):
-            continue
-        if y0 < 0.16 * ph or y1 > 0.94 * ph or (size >= 0.98 * max_size and y0 < 0.35 * ph):
-            continue  # titre, pied de page, numéro
-        out.append((x0, y0, x1, y1, re.sub(BULLET, "", txt)))
-    return out
-
-
 def pdf_to_slides(pdf_path: Path, outdir: Path):
-    images, texts, zones = [], [], []
+    images, texts = [], []
     doc = fitz.open(str(pdf_path))
     for i, page in enumerate(doc):
-        z = 2560 / page.rect.width
-        pix = page.get_pixmap(matrix=fitz.Matrix(z, z))
+        zoom = 2560 / page.rect.width
+        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom))
         img = outdir / f"slide_{i + 1:03d}.png"
         pix.save(str(img))
         images.append(img)
         texts.append(" ".join(page.get_text().split()))
-        s = min(1920 / pix.width, 1080 / pix.height)  # position de la diapo dans le cadre 16:9
-        ox, oy = (1920 - pix.width * s) / 2, (1080 - pix.height * s) / 2
-        zs = []
-        for x0, y0, x1, y1, txt in page_items(page):
-            px0, py0, px1, py1 = (x0 * z * s + ox) / 19.2, (y0 * z * s + oy) / 10.8, (x1 * z * s + ox) / 19.2, (y1 * z * s + oy) / 10.8
-            zs.append({"rect": [px0, py0, px1 - px0, py1 - py0], "text": txt})
-        zones.append(zs)
     doc.close()
-    return images, texts, zones
+    return images, texts
 
 
 def prepare_document(uploaded):
-    workdir = Path(tempfile.mkdtemp(prefix="studio_"))
+    workdir = Path(tempfile.mkdtemp(prefix="ppt2video_"))
     src = workdir / uploaded.name
     src.write_bytes(uploaded.getvalue())
+
     notes = None
     if src.suffix.lower() in (".pptx", ".pptm"):
         notes = read_pptx_notes(src)
@@ -168,667 +139,833 @@ def prepare_document(uploaded):
         pdf = src
     else:
         raise RuntimeError("Format non pris en charge (PPTX ou PDF uniquement).")
-    images, page_texts, zones = pdf_to_slides(pdf, workdir)
-    scripts = [(notes[i] if notes and i < len(notes) and notes[i] else page_texts[i]) for i in range(len(images))]
-    return workdir, images, scripts, zones
+
+    images, page_texts = pdf_to_slides(pdf, workdir)
+    scripts = [
+        (notes[i] if notes and i < len(notes) and notes[i] else (page_texts[i] if i < len(page_texts) else ""))
+        for i in range(len(images))
+    ]
+    return workdir, images, scripts
 
 
 # --------------------------------------------------------------------------
-# 2. Voix (avec nouvelles tentatives et voix de secours) et repérage dans le texte
+# 2. Moteur Graphique & Détourage Présentatrice
 # --------------------------------------------------------------------------
-def split_sentences(text: str):
-    return [p.strip() for p in re.split(r"(?<=[.!?…;:])\s+|\n+", text.strip()) if p.strip()]
+def prepare_presenter_cutout(image_path: Path, out_png: Path) -> Path:
+    """Détoure automatiquement l'arrière-plan de la photo de la présentatrice."""
+    raw_bytes = image_path.read_bytes()
+    cutout_bytes = remove_bg(raw_bytes)
+    out_png.write_bytes(cutout_bytes)
+    return out_png
 
 
-def chunk_text(text, limit=400):
-    """Morceaux courts : le service de voix coupe la connexion sur les longs textes."""
-    chunks, cur = [], ""
-    for s in split_sentences(text):
-        if cur and len(cur) + len(s) + 1 > limit:
-            chunks.append(cur)
-            cur = s
-        else:
-            cur = f"{cur} {s}".strip()
-    if cur:
-        chunks.append(cur)
-    return chunks or [text]
-
-
-def audio_duration(path: Path) -> float:
-    r = subprocess.run([FFMPEG, "-i", str(path)], capture_output=True, text=True)
-    m = re.search(r"Duration: (\d+):(\d+):(\d+\.?\d*)", r.stderr)
-    return int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m else 0.0
-
-
-async def _tts_once(text, voice, rate, out_path, boundary):
-    try:
-        comm = edge_tts.Communicate(text, voice, rate=rate, **({"boundary": boundary} if boundary else {}))
-    except TypeError:
-        comm = edge_tts.Communicate(text, voice, rate=rate)
-    events, got = [], False
-    with open(out_path, "wb") as f:
-        async for ch in comm.stream():
-            if ch["type"] == "audio":
-                got = True
-                f.write(ch["data"])
-            elif ch["type"] in ("WordBoundary", "SentenceBoundary"):
-                events.append((ch["offset"] / 1e7, ch.get("duration", 0) / 1e7, ch.get("text", "")))
-    if not got:
-        raise RuntimeError("Aucun son reçu")
-    return events
-
-
-def synthesize(text, voice, speed_pct, out_path: Path):
-    """Retourne (événements de timing, True si la voix de secours a servi)."""
-    rate = f"{speed_pct:+d}%"
-    parts, events, offset, fallback = [], [], 0.0, False
-    for n, chunk in enumerate(chunk_text(text)):
-        part = out_path.with_name(f"{out_path.stem}_p{n}.mp3")
-        ev, err = None, None
-        for attempt in range(4):
-            try:
-                ev = asyncio.run(_tts_once(chunk, voice, rate, part, "WordBoundary" if attempt == 0 else None))
-                break
-            except Exception as e:
-                err = e
-                time.sleep(1.5 * (attempt + 1))
-        if ev is None:
-            try:
-                from gtts import gTTS
-                gTTS(chunk, lang="fr").save(str(part))
-                ev, fallback = [], True
-            except Exception as e2:
-                raise RuntimeError("La voix n'a pas pu être générée (service Microsoft puis service de secours). "
-                                   f"Réessaie dans quelques minutes. Détail : {err} / {e2}")
-        events += [(offset + t, d, tx) for t, d, tx in ev]
-        offset += audio_duration(part)
-        parts.append(part)
-    with open(out_path, "wb") as f:
-        for p in parts:
-            f.write(p.read_bytes())
-    return events, fallback
-
-
-def get_voice(S, text, voice, speed):
-    """Voix en cache : une phrase déjà générée n'est jamais refaite (aperçus et génération finale rapides)."""
-    key = hashlib.md5(f"{text}|{voice}|{speed}".encode()).hexdigest()
-    hit = S["voice"].get(key)
-    if hit and hit["path"].exists():
-        return hit
-    path = S["workdir"] / f"voice_{key[:10]}.mp3"
-    events, fb = synthesize(text, voice, speed, path)
-    S["voice"][key] = {"path": path, "events": events, "fallback": fb}
-    return S["voice"][key]
-
-
-def _norm(s: str) -> str:
-    s = unicodedata.normalize("NFD", s.lower())
-    return re.sub(r"[\W_]+", "", "".join(c for c in s if unicodedata.category(c) != "Mn"))
-
-
-def phrase_time(phrase, script, events, audio_dur):
-    """Instant où la voix prononce le début de `phrase` (None si introuvable dans le texte)."""
-    ns, npz = _norm(script), _norm(phrase)
-    if not ns or not npz:
-        return None
-    idx = ns.find(npz)
-    if idx < 0:
-        idx = ns.find(npz[: max(8, len(npz) // 2)])
-    if idx < 0:
-        return None
-    if events:
-        cum, ev_c = 0, []
-        for _, _, tx in events:
-            ev_c.append(cum)
-            cum += len(_norm(tx))
-        if cum and abs(cum - len(ns)) <= 0.15 * len(ns):
-            k = max(i for i, v in enumerate(ev_c) if v <= idx)
-            t, d, tx = events[k]
-            return t + d * min(1.0, (idx - ev_c[k]) / max(1, len(_norm(tx))))
-    return idx / len(ns) * audio_dur
-
-
-def trigger_options(script):
-    out = [START_LABEL]
-    for s in split_sentences(script):
-        for part in (re.split(r",\s+", s) if len(s) > 90 else [s]):
-            if len(part.split()) >= 3 and part not in out:
-                out.append(part)
-    return out
-
-
-# --------------------------------------------------------------------------
-# 3. Placement automatique des mises en avant (infos essentielles seulement)
-# --------------------------------------------------------------------------
-STOP = set("dans pour avec sans cette elle elles nous vous leur leurs sont etre avoir aussi mais donc ainsi plus tres "
-           "tout tous toute toutes comme chez entre vers sous doit faire fait peut".split())
-KEY_WORDS = {"obliga", "interd", "jamais", "danger", "attent", "import", "toujou", "risque", "strict", "imperat"}
-
-
-def tokens(text: str) -> set:
-    t = unicodedata.normalize("NFD", text.lower())
-    t = "".join(c for c in t if unicodedata.category(c) != "Mn")
-    return {w[:6] for w in re.findall(r"[a-z0-9]{4,}", t) if w not in STOP}
-
-
-def match_zone(sentence, zones):
-    s, best, best_score = tokens(sentence), None, 0.0
-    for i, z in enumerate(zones):
-        b = tokens(z["text"])
-        inter = len(s & b)
-        if not b or not inter or (len(b) > 1 and inter < 2) or z["rect"][2] * z["rect"][3] > 0.55 * 100 * 100:
-            continue
-        cover = inter / len(b)
-        if cover < 0.5:
-            continue
-        score = cover + 0.1 * inter / math.sqrt(len(s) * len(b))
-        if score > best_score:
-            best, best_score = i, score
-    return best, best_score
-
-
-def auto_steps(script, zones, styles, max_steps, rot):
-    best = {}
-    for si, s in enumerate(split_sentences(script)):
-        zi, sc = match_zone(s, zones)
-        if zi is None:
-            continue
-        sc += 0.2 * bool(tokens(s) & KEY_WORDS)
-        if zi not in best or sc > best[zi][0]:
-            best[zi] = (sc, s)
-    chosen = sorted(best.items(), key=lambda kv: -kv[1][0])[:max_steps]
-    order = {s: i for i, s in enumerate(split_sentences(script))}
-    chosen.sort(key=lambda kv: order.get(kv[1][1], 0))
-    steps = [{"trigger": sent, "zone": zi, "rect": list(zones[zi]["rect"]),
-              "style": styles[(rot + k) % len(styles)], "color": None, "duration": "auto"}
-             for k, (zi, (_, sent)) in enumerate(chosen)]
-    return steps, rot + len(steps)
-
-
-# --------------------------------------------------------------------------
-# 4. Graphismes (calques transparents) et rendu image par image
-# --------------------------------------------------------------------------
-def fit_to(slide_path: Path, W: int, H: int) -> Image.Image:
+def prepare_base_1080p(slide_path: Path) -> Image.Image:
     src = Image.open(slide_path).convert("RGBA")
-    r = min(W / src.width, H / src.height)
-    nw, nh = int(src.width * r), int(src.height * r)
-    canvas = Image.new("RGBA", (W, H), (255, 255, 255, 255))
-    canvas.paste(src.resize((nw, nh), Image.LANCZOS), ((W - nw) // 2, (H - nh) // 2))
+    ratio = min(1920 / src.width, 1080 / src.height)
+    nw, nh = int(src.width * ratio), int(src.height * ratio)
+    resized = src.resize((nw, nh), Image.Resampling.LANCZOS)
+    canvas = Image.new("RGBA", (1920, 1080), (255, 255, 255, 255))
+    canvas.paste(resized, ((1920 - nw) // 2, (1080 - nh) // 2))
     return canvas
 
 
-def _font(size):
-    for name in ("arialbd.ttf", "LiberationSans-Bold.ttf", "DejaVuSans-Bold.ttf"):
-        try:
-            return ImageFont.truetype(name, size)
-        except Exception:
-            pass
-    return ImageFont.load_default()
-
-
-def make_overlay(base: Image.Image, rect, style, rgb, step_no) -> Image.Image:
-    W, H = base.size
-    k = W / 1920
-    pad = int(10 * k)
-    x1, y1 = max(0, int(W * rect[0] / 100) - pad), max(0, int(H * rect[1] / 100) - pad)
-    x2, y2 = min(W, int(W * (rect[0] + rect[2]) / 100) + pad), min(H, int(H * (rect[1] + rect[3]) / 100) + pad)
-    bw, bh = max(10, x2 - x1), max(10, y2 - y1)
+def generate_callout_overlay(base_1080p: Image.Image, action: dict, step_idx: int) -> Image.Image:
+    W, H = 1920, 1080
     layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
 
-    if style == "spotlight":
+    style = action["style"]
+    rgb = ACCENT_COLORS.get(action["color"], (37, 99, 235))
+    x1 = int(W * (action["x"] / 100.0))
+    y1 = int(H * (action["y"] / 100.0))
+    x2 = int(W * min(100.0, action["x"] + action["w"]) / 100.0)
+    y2 = int(H * min(100.0, action["y"] + action["h"]) / 100.0)
+    bw, bh = max(10, x2 - x1), max(10, y2 - y1)
+
+    if style == "spotlight_soft":
+        dark = Image.new("RGBA", (W, H), (15, 23, 42, 155))
         mask = Image.new("L", (W, H), 255)
-        ImageDraw.Draw(mask).rounded_rectangle([x1, y1, x2, y2], radius=int(22 * k), fill=0)
-        mask = mask.filter(ImageFilter.GaussianBlur(radius=max(2, int(14 * k)))).point(lambda p: int(p * 0.62))
-        dark = Image.new("RGBA", (W, H), (15, 23, 42, 255))
-        dark.putalpha(mask)
+        ImageDraw.Draw(mask).rounded_rectangle([x1, y1, x2, y2], radius=22, fill=0)
+        mask = mask.filter(ImageFilter.GaussianBlur(radius=14))
+        dark.putalpha(mask.point(lambda p: int(p * 0.62)))
         layer = Image.alpha_composite(layer, dark)
-        ImageDraw.Draw(layer).rounded_rectangle([x1, y1, x2, y2], radius=int(22 * k), outline=(*rgb, 220),
-                                                width=max(2, int(4 * k)))
-    elif style == "card":
-        scale = max(1.12, min(1.5, 0.42 * W / bw))
-        nw, nh = min(W - 40, int(bw * scale)), min(H - 40, int(bh * scale))
-        card = base.crop((x1, y1, x2, y2)).resize((nw, nh), Image.LANCZOS)
-        cm = Image.new("L", (nw, nh), 0)
-        ImageDraw.Draw(cm).rounded_rectangle([0, 0, nw, nh], radius=int(16 * k), fill=255)
-        card.putalpha(cm)
+        ImageDraw.Draw(layer).rounded_rectangle([x1, y1, x2, y2], radius=22, outline=(*rgb, 210), width=4)
+
+    elif style == "pop_card":
+        crop_box = base_1080p.crop((x1, y1, x2, y2))
+        scale = 1.14
+        nw, nh = int(bw * scale), int(bh * scale)
+        zoomed = crop_box.resize((nw, nh), Image.Resampling.LANCZOS)
+
+        card_mask = Image.new("L", (nw, nh), 0)
+        ImageDraw.Draw(card_mask).rounded_rectangle([0, 0, nw, nh], radius=16, fill=255)
+        zoomed.putalpha(card_mask)
+
         px = max(20, min(W - nw - 20, x1 - (nw - bw) // 2))
         py = max(20, min(H - nh - 20, y1 - (nh - bh) // 2))
+
         shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        ImageDraw.Draw(shadow).rounded_rectangle([px + 8, py + 14, px + nw + 8, py + nh + 14], radius=int(18 * k),
-                                                 fill=(15, 23, 42, 130))
-        layer = Image.alpha_composite(layer, shadow.filter(ImageFilter.GaussianBlur(radius=max(3, int(18 * k)))))
-        layer.alpha_composite(card, dest=(px, py))
-        ImageDraw.Draw(layer).rounded_rectangle([px, py, px + nw, py + nh], radius=int(16 * k), outline=(*rgb, 240),
-                                                width=max(2, int(5 * k)))
-    elif style == "highlight":
-        ImageDraw.Draw(layer).rounded_rectangle([x1, y1, x2, y2], radius=int(12 * k), fill=(*rgb, 90))
+        ImageDraw.Draw(shadow).rounded_rectangle(
+            [px + 8, py + 14, px + nw + 8, py + nh + 14], radius=18, fill=(15, 23, 42, 120)
+        )
+        shadow = shadow.filter(ImageFilter.GaussianBlur(radius=18))
+        layer = Image.alpha_composite(layer, shadow)
+        layer.paste(zoomed, (px, py), zoomed)
+        ImageDraw.Draw(layer).rounded_rectangle([px, py, px + nw, py + nh], radius=16, outline=(*rgb, 240), width=5)
+
+    elif style == "highlighter":
+        hl_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        ImageDraw.Draw(hl_layer).rounded_rectangle([x1, y1, x2, y2], radius=12, fill=(*rgb, 85))
+        layer = Image.alpha_composite(layer, hl_layer)
+
     elif style == "underline":
-        t = max(3, int(5 * k))
-        ImageDraw.Draw(layer).rounded_rectangle([x1, y2 - t // 2, x2, y2 + t], radius=t, fill=(*rgb, 245))
+        draw.rounded_rectangle([x1, y2 - 4, x2, y2 + 4], radius=4, fill=(*rgb, 240))
+
     elif style == "badge":
-        r = int(28 * k)
-        bx, by = max(r + 6, x1), max(r + 6, y1)
-        sh = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        ImageDraw.Draw(sh).ellipse([bx - r + 3, by - r + 5, bx + r + 3, by + r + 5], fill=(0, 0, 0, 110))
-        layer = Image.alpha_composite(layer, sh.filter(ImageFilter.GaussianBlur(radius=max(2, int(6 * k)))))
-        d = ImageDraw.Draw(layer)
-        d.ellipse([bx - r, by - r, bx + r, by + r], fill=(*rgb, 255), outline=(255, 255, 255, 255), width=max(2, int(4 * k)))
+        r = 28
+        bx, by = max(r + 10, x1), max(r + 10, y1)
+        shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        ImageDraw.Draw(shadow).ellipse([bx - r + 3, by - r + 5, bx + r + 3, by + r + 5], fill=(0, 0, 0, 110))
+        shadow = shadow.filter(ImageFilter.GaussianBlur(radius=6))
+        layer = Image.alpha_composite(layer, shadow)
+
+        b_draw = ImageDraw.Draw(layer)
+        b_draw.ellipse([bx - r, by - r, bx + r, by + r], fill=(*rgb, 255), outline=(255, 255, 255, 255), width=4)
         try:
-            d.text((bx, by), str(step_no), fill=(255, 255, 255, 255), font=_font(int(30 * k)), anchor="mm")
+            font = ImageFont.truetype("arialbd.ttf", 30)
         except Exception:
-            d.text((bx - 6 * k, by - 8 * k), str(step_no), fill=(255, 255, 255, 255), font=_font(int(30 * k)))
+            font = ImageFont.load_default()
+        label = str(step_idx)
+        bbox = b_draw.textbbox((0, 0), label, font=font)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        b_draw.text((bx - tw // 2, by - th // 2 - 2), label, fill=(255, 255, 255, 255), font=font)
+
     return layer
 
 
-def add_presenter(base: Image.Image, photo_path: Path, position: str) -> Image.Image:
-    W, H = base.size
-    size = int(H * 0.24)
-    ph = Image.open(photo_path).convert("RGBA")
-    side = min(ph.size)
-    ph = ph.crop(((ph.width - side) // 2, (ph.height - side) // 2, (ph.width + side) // 2, (ph.height + side) // 2))
-    ph = ph.resize((size, size), Image.LANCZOS)
-    m = Image.new("L", (size, size), 0)
-    ImageDraw.Draw(m).ellipse([0, 0, size - 1, size - 1], fill=255)
-    ring = Image.new("RGBA", (size + 10, size + 10), (0, 0, 0, 0))
-    ImageDraw.Draw(ring).ellipse([0, 0, size + 9, size + 9], fill=(255, 255, 255, 255))
-    margin = int(H * 0.04)
-    x = margin if "gauche" in position else W - size - 10 - margin
-    y = margin if "Haut" in position else H - size - 10 - margin
-    out = base.copy()
-    shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    ImageDraw.Draw(shadow).ellipse([x + 3, y + 6, x + size + 13, y + size + 16], fill=(0, 0, 0, 100))
-    out = Image.alpha_composite(out, shadow.filter(ImageFilter.GaussianBlur(6)))
-    out.alpha_composite(ring, dest=(x, y))
-    out.paste(ph, (x + 5, y + 5), m)
-    return out
+def build_canvas_background(slide_path: Path, actions: list[dict], active_idx: int | None, width_px: int, height_px: int) -> Image.Image:
+    canvas = prepare_base_1080p(slide_path)
+    for idx, act in enumerate(actions):
+        if idx == active_idx:
+            continue
+        overlay = generate_callout_overlay(canvas, act, idx + 1)
+        canvas = Image.alpha_composite(canvas, overlay)
+    return canvas.resize((width_px, height_px), Image.Resampling.LANCZOS).convert("RGB")
 
 
-def smooth(x: float) -> float:
-    x = max(0.0, min(1.0, x))
-    return x * x * (3 - 2 * x)
+# --------------------------------------------------------------------------
+# 3. Synthèse Vocale + Sous-Titres Dynamiques (.ASS) + Lip-Sync
+# --------------------------------------------------------------------------
+async def _tts_with_timings(text: str, voice: str, rate: str, out_path: Path) -> list[dict]:
+    communicate = edge_tts.Communicate(text, voice, rate=rate)
+    word_timings = []
+    with open(out_path, "wb") as audio_file:
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                audio_file.write(chunk["data"])
+            elif chunk["type"] == "WordBoundary":
+                start_sec = chunk["offset"] / 10_000_000.0
+                dur_sec = chunk["duration"] / 10_000_000.0
+                word_timings.append({
+                    "word": chunk["text"],
+                    "start": start_sec,
+                    "end": start_sec + dur_sec,
+                })
+    return word_timings
+
+
+def synthesize_with_timings(text: str, voice: str, speed_pct: int, out_path: Path) -> list[dict]:
+    return asyncio.run(_tts_with_timings(text, voice, f"{speed_pct:+d}%", out_path))
+
+
+def _fmt_ass_time(sec: float) -> str:
+    h = int(sec // 3600)
+    m = int((sec % 3600) // 60)
+    s = sec % 60
+    return f"{h}:{m:02d}:{s:05.2f}"
+
+
+def generate_dynamic_subtitles_ass(word_timings: list[dict], out_ass: Path):
+    """Crée un fichier de sous-titres modernes avec mise en surbrillance du mot prononcé."""
+    header = """[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,44,&H00FFFFFF,&H0000FFFF,&H001E293B,&H990F172A,-1,0,0,0,100,100,0,0,3,14,0,2,260,260,48,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    if not word_timings:
+        out_ass.write_text(header, encoding="utf-8")
+        return
+
+    # Regroupe les mots par paquets de 7 pour une lecture fluide et dynamique
+    chunk_size = 7
+    events = []
+    for i in range(0, len(word_timings), chunk_size):
+        group = word_timings[i : i + chunk_size]
+        for active_j, w_info in enumerate(group):
+            t_start = w_info["start"]
+            t_end = group[active_j + 1]["start"] if active_j + 1 < len(group) else w_info["end"] + 0.15
+            if t_end <= t_start:
+                t_end = t_start + 0.1
+
+            # Le mot actif est coloré en jaune/doré vif (&H0038BDF8 ou &H0000D7FF)
+            styled_words = []
+            for k, item in enumerate(group):
+                word_txt = item["word"]
+                if k == active_j:
+                    styled_words.append(r"{\c&H0038D9FF&}" + word_txt + r"{\c&H00FFFFFF&}")
+                else:
+                    styled_words.append(word_txt)
+
+            line_text = " ".join(styled_words)
+            events.append(f"Dialogue: 0,{_fmt_ass_time(t_start)},{_fmt_ass_time(t_end)},Default,,0,0,0,,{line_text}")
+
+    out_ass.write_text(header + "\n".join(events), encoding="utf-8")
+
+
+def _normalize(s: str) -> str:
+    return re.sub(r"[^\w\s]", "", s.lower()).strip()
+
+
+def resolve_action_timings(actions: list[dict], word_timings: list[dict], slide_duration: float) -> list[dict]:
+    if not actions:
+        return []
+    resolved = []
+    norm_words = [_normalize(w["word"]) for w in word_timings]
+
+    for idx, act in enumerate(actions):
+        trigger = _normalize(act.get("trigger_phrase", ""))
+        start_sec = 0.0
+        if trigger and word_timings:
+            trigger_tokens = trigger.split()
+            n_tok = len(trigger_tokens)
+            found_idx = None
+            for i in range(len(norm_words) - n_tok + 1):
+                if norm_words[i : i + n_tok] == trigger_tokens:
+                    found_idx = i
+                    break
+            if found_idx is None and trigger_tokens:
+                for i, nw in enumerate(norm_words):
+                    if trigger_tokens[0] in nw:
+                        found_idx = i
+                        break
+            if found_idx is not None:
+                start_sec = max(0.0, word_timings[found_idx]["start"] - 0.15)
+            else:
+                start_sec = (idx / max(1, len(actions))) * (slide_duration * 0.8)
+        else:
+            start_sec = 0.2
+        resolved.append({**act, "resolved_start": start_sec})
+
+    resolved.sort(key=lambda a: a["resolved_start"])
+    for idx, act in enumerate(resolved):
+        mode = act.get("duration_mode", "until_next")
+        s = act["resolved_start"]
+        if mode == "until_next" and idx + 1 < len(resolved):
+            e = max(s + 0.5, resolved[idx + 1]["resolved_start"])
+        elif mode == "fixed_3":
+            e = min(slide_duration, s + 3.0)
+        elif mode == "fixed_5":
+            e = min(slide_duration, s + 5.0)
+        else:
+            e = slide_duration
+        act["start"], act["end"] = s, e
+    return resolved
+
+
+def generate_talking_avatar_did(image_path: Path, audio_path: Path, api_key: str, out_mp4: Path) -> Path:
+    headers = {"Authorization": f"Basic {api_key.strip()}", "accept": "application/json"}
+    with open(image_path, "rb") as f:
+        res_img = requests.post("https://api.d-id.com/images", files={"image": f}, headers=headers, timeout=30)
+        res_img.raise_for_status()
+        image_url = res_img.json()["url"]
+    with open(audio_path, "rb") as f:
+        res_aud = requests.post("https://api.d-id.com/audios", files={"audio": f}, headers=headers, timeout=30)
+        res_aud.raise_for_status()
+        audio_url = res_aud.json()["url"]
+
+    payload = {"source_url": image_url, "script": {"type": "audio", "audio_url": audio_url}}
+    res_talk = requests.post("https://api.d-id.com/talks", json=payload, headers=headers, timeout=30)
+    res_talk.raise_for_status()
+    talk_id = res_talk.json()["id"]
+
+    while True:
+        status_res = requests.get(f"https://api.d-id.com/talks/{talk_id}", headers=headers, timeout=30).json()
+        if status_res.get("status") == "done":
+            out_mp4.write_bytes(requests.get(status_res["result_url"], timeout=60).content)
+            return out_mp4
+        elif status_res.get("status") == "error":
+            raise RuntimeError(f"Erreur D-ID : {status_res}")
+        time.sleep(2)
+
+
+# --------------------------------------------------------------------------
+# 4. Moteur Vidéo FFmpeg (Présentatrice détourée, Sous-titres, Musique)
+# --------------------------------------------------------------------------
+def get_duration(media_path: Path) -> float:
+    res = subprocess.run([FFMPEG, "-i", str(media_path)], capture_output=True, text=True)
+    for line in res.stderr.splitlines():
+        if "Duration:" in line:
+            t_str = line.split("Duration:")[1].split(",")[0].strip()
+            h, m, s = t_str.split(":")
+            return int(h) * 3600 + int(m) * 60 + float(s)
+    return 3.0
 
 
 def run_ffmpeg(args):
-    r = subprocess.run([FFMPEG, "-y", *args], capture_output=True, text=True)
-    if r.returncode != 0:
-        raise RuntimeError("Erreur ffmpeg :\n" + r.stderr[-1500:])
+    result = subprocess.run([FFMPEG, "-y", *args], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError("Erreur ffmpeg :\n" + result.stderr[-1500:])
 
 
-def render_segment(base, steps, audio, pause, silent_duration, out: Path) -> float:
-    """Diapo animée : image par image (fondus doux), diffusée à ffmpeg avec la voix."""
-    W, H = base.size
-    dur = (audio_duration(audio) + pause) if audio else silent_duration
-    layers = [(s["start"], s["end"], make_overlay(base, s["rect"], s["style"], s["rgb"], s["no"])) for s in steps]
-    static, cache = base.convert("RGB").tobytes(), {}
-    cmd = [FFMPEG, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}",
-           "-r", str(FPS), "-i", "-"]
-    cmd += (["-i", str(audio), "-af", f"apad=pad_dur={pause}"] if audio
-            else ["-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=r=24000:cl=mono"])
-    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-ar", "24000", "-ac", "1", "-shortest", str(out)]
-    log = open(out.with_suffix(".log"), "wb")
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=log)
-    try:
-        for f in range(int(dur * FPS) + 1):
-            t = f / FPS
-            active = []
-            for li, (a, b, _) in enumerate(layers):
-                if a <= t <= b:
-                    e = smooth(min((t - a) / FADE, (b - t) / FADE))
-                    if e > 0.001:
-                        active.append((li, round(e, 2)))
-            if not active:
-                data = static
-            else:
-                key = tuple(active)
-                data = cache.get(key)
-                if data is None:
-                    frame = base
-                    for li, e in active:
-                        ov = layers[li][2]
-                        if e < 0.999:
-                            ov = ov.copy()
-                            ov.putalpha(ov.getchannel("A").point(lambda p, e=e: int(p * e)))
-                        frame = Image.alpha_composite(frame, ov)
-                    data = frame.convert("RGB").tobytes()
-                    if all(e >= 0.999 for _, e in active):
-                        cache[key] = data
-            proc.stdin.write(data)
-    except BrokenPipeError:
-        pass
-    finally:
-        try:
-            proc.stdin.close()
-        except Exception:
-            pass
-        code = proc.wait()
-        log.close()
-    if code != 0:
-        raise RuntimeError("Erreur ffmpeg (rendu) :\n" + out.with_suffix(".log").read_text(errors="ignore")[-1200:])
-    return dur
+def build_camera_filter(effect_code: str, duration: float) -> str:
+    base_prep = (
+        "scale=1920:1080:force_original_aspect_ratio=decrease,"
+        "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=white"
+    )
+    total_frames = max(int(duration * 25), 25)
+    if effect_code == "static":
+        return f"{base_prep},format=yuv420p"
+
+    upscale = f"{base_prep},scale=3840:2160"
+    d = total_frames
+    formulas = {
+        "zoom_in": f"z='1+0.10*(on/{d})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'",
+        "zoom_out": f"z='1.10-0.10*(on/{d})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'",
+        "pan_right": f"z='1.08':x='(iw-iw/zoom)*(on/{d})':y='ih/2-(ih/zoom/2)'",
+        "pan_left": f"z='1.08':x='(iw-iw/zoom)*(1-on/{d})':y='ih/2-(ih/zoom/2)'",
+    }
+    zp = formulas.get(effect_code, formulas["zoom_in"])
+    return f"{upscale},zoompan={zp}:d={d}:s=1920x1080:fps=25,format=yuv420p"
 
 
-def resolve_steps(steps, zones, script, events, audio_dur, dur, G):
-    out = []
-    for k, s in enumerate(steps):
-        rect = zones[s["zone"]]["rect"] if 0 <= s["zone"] < len(zones) else s["rect"]
-        trig = (s.get("trigger") or "").strip()
-        t = None if (not trig or trig == START_LABEL) else phrase_time(trig, script, events, audio_dur)
-        if trig == START_LABEL or not trig:
-            start = 0.2
-        elif t is None:
-            start = (k / max(1, len(steps))) * 0.8 * dur  # phrase modifiée depuis : répartition régulière
+def build_segment(
+    workdir: Path,
+    slide_idx: int,
+    image: Path,
+    audio: Path | None,
+    word_timings: list[dict],
+    pause: float,
+    silent_duration: float,
+    effect_code: str,
+    raw_actions: list[dict],
+    presenter_media: Path | None,
+    presenter_style: str,
+    presenter_pos: str,
+    show_subtitles: bool,
+    out: Path,
+) -> float:
+    duration = (get_duration(audio) + pause) if audio is not None else silent_duration
+    vf_slide = build_camera_filter(effect_code, duration)
+    actions = resolve_action_timings(raw_actions, word_timings, duration)
+
+    inputs = ["-loop", "1", "-framerate", "25", "-t", f"{duration:.3f}", "-i", str(image)]
+    next_input_idx = 1
+
+    if audio is not None:
+        inputs += ["-i", str(audio)]
+        af_filter = f"[{next_input_idx}:a]apad=pad_dur={pause}[aout]"
+    else:
+        inputs += ["-f", "lavfi", "-t", f"{duration:.3f}", "-i", "anullsrc=r=24000:cl=mono"]
+        af_filter = f"[{next_input_idx}:a]anull[aout]"
+    next_input_idx += 1
+
+    filter_chains = [f"[0:v]{vf_slide}[v_base]"]
+    current_v = "[v_base]"
+
+    # 1. Overlays Motion Design synchronisés
+    if actions:
+        base_1080p = prepare_base_1080p(image)
+        for act_i, act in enumerate(actions, start=1):
+            ov_img = generate_callout_overlay(base_1080p, act, act_i)
+            ov_path = workdir / f"ov_{slide_idx}_{act_i}.png"
+            ov_img.save(str(ov_path))
+
+            t_start = max(0.0, float(act["start"]))
+            t_end = min(duration, float(act["end"]))
+            if t_end <= t_start + 0.2:
+                continue
+
+            fade_d = min(0.35, (t_end - t_start) * 0.3)
+            inputs += ["-loop", "1", "-framerate", "25", "-t", f"{duration:.3f}", "-i", str(ov_path)]
+            in_idx = next_input_idx
+            next_input_idx += 1
+
+            ov_tag = f"[ov_{act_i}]"
+            out_tag = f"[v_step_{act_i}]"
+            filter_chains.append(
+                f"[{in_idx}:v]format=rgba,"
+                f"fade=t=in:st={t_start:.2f}:d={fade_d:.2f}:alpha=1,"
+                f"fade=t=out:st={max(t_start, t_end - fade_d):.2f}:d={fade_d:.2f}:alpha=1{ov_tag}"
+            )
+            filter_chains.append(
+                f"{current_v}{ov_tag}overlay=0:0:enable='between(t,{t_start:.2f},{t_end:.2f})'{out_tag}"
+            )
+            current_v = out_tag
+
+    # 2. Sous-titres dynamiques karaoké (façon Synthesia / LinkedIn Learning)
+    if show_subtitles and word_timings:
+        ass_path = workdir / f"subs_{slide_idx}.ass"
+        generate_dynamic_subtitles_ass(word_timings, ass_path)
+        escaped_ass = ass_path.as_posix().replace(":", r"\:")
+        filter_chains.append(f"{current_v}ass='{escaped_ass}'[v_sub]")
+        current_v = "[v_sub]"
+
+    # 3. Présentatrice (Buste détouré façon Synthesia OU Médaillon circulaire)
+    if presenter_media is not None and presenter_media.exists():
+        is_image = presenter_media.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
+        if is_image:
+            inputs += ["-loop", "1", "-framerate", "25", "-t", f"{duration:.3f}", "-i", str(presenter_media)]
         else:
-            start = max(0.0, t - 0.1)
-        out.append({**s, "rect": rect, "start": start, "rgb": ACCENTS[s.get("color") or G["accent"]]})
-    out.sort(key=lambda s: s["start"])
-    final = []
-    for k, s in enumerate(out):
-        nxt = out[k + 1]["start"] if k + 1 < len(out) else dur
-        mode = s.get("duration", "auto")
-        end = dur if mode == "end" else s["start"] + 3.0 if mode == "fixed3" else min(s["start"] + 5.0, nxt - 0.15)
-        s["end"] = min(end, dur)
-        if s["end"] - s["start"] >= 0.8:
-            s["no"] = len(final) + 1
-            final.append(s)
+            inputs += ["-stream_loop", "-1", "-t", f"{duration:.3f}", "-i", str(presenter_media)]
+        pres_idx = next_input_idx
+
+        if presenter_style == "Buste détouré (façon Synthesia)":
+            # Hauteur 420px calée tout en bas de l'écran (effet présentatrice sur plateau)
+            xy = "W-w-30:H-h" if presenter_pos == "Bas droite" else "30:H-h"
+            filter_chains.append(f"[{pres_idx}:v]scale=-1:420,format=rgba[pres_cut]")
+            filter_chains.append(f"{current_v}[pres_cut]overlay={xy}:shortest=1[vout]")
+        else:
+            margin = 35
+            xy = f"W-w-{margin}:H-h-{margin}" if presenter_pos == "Bas droite" else f"{margin}:H-h-{margin}"
+            filter_chains.append(
+                f"[{pres_idx}:v]scale=260:260:force_original_aspect_ratio=increase,crop=260:260,"
+                f"format=yuva420p,geq=lum='p(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':"
+                f"a='if(lte((X-130)*(X-130)+(Y-130)*(Y-130),128*128),255,0)'[pip]"
+            )
+            filter_chains.append(f"{current_v}[pip]overlay={xy}:shortest=1[vout]")
+    else:
+        filter_chains.append(f"{current_v}null[vout]")
+
+    filter_chains.append(af_filter)
+    run_ffmpeg([
+        *inputs,
+        "-filter_complex", ";".join(filter_chains),
+        "-map", "[vout]",
+        "-map", "[aout]",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-r", "25",
+        "-c:a", "aac", "-ar", "24000", "-ac", "1",
+        "-t", f"{duration:.3f}",
+        str(out),
+    ])
+    return get_duration(out)
+
+
+def finalize_master_video(
+    segments: list[Path],
+    durations: list[float],
+    slide_configs: list[dict],
+    music_path: Path | None,
+    music_vol: float,
+    show_progress_bar: bool,
+    out_path: Path,
+):
+    """Assemble les diapos, ajoute la barre de progression globale et mixe la musique avec auto-ducking."""
+    temp_concat = out_path.parent / "temp_concat.mp4"
+
+    if len(segments) == 1:
+        shutil.copy(segments[0], temp_concat)
+    else:
+        inputs = []
+        for seg in segments:
+            inputs += ["-i", str(seg)]
+
+        filter_parts = []
+        current_v, current_a = "[0:v]", "[0:a]"
+        cumulative_offset = durations[0]
+
+        for i in range(1, len(segments)):
+            cfg = slide_configs[i]
+            trans_type = cfg["transition"]
+            trans_dur = cfg["trans_dur"] if trans_type != "none" else 0.0
+            trans_dur = min(trans_dur, min(durations[i - 1], durations[i]) * 0.45)
+
+            next_v, next_a = f"[v{i}]", f"[a{i}]"
+            if trans_type == "none" or trans_dur <= 0.05:
+                filter_parts.append(f"{current_v}[{i}:v]concat=n=2:v=1:a=0{next_v}")
+                filter_parts.append(f"{current_a}[{i}:a]concat=n=2:v=0:a=1{next_a}")
+                cumulative_offset += durations[i]
+            else:
+                offset = max(0.0, cumulative_offset - trans_dur)
+                filter_parts.append(
+                    f"{current_v}[{i}:v]xfade=transition={trans_type}:duration={trans_dur:.3f}:offset={offset:.3f}{next_v}"
+                )
+                filter_parts.append(f"{current_a}[{i}:a]acrossfade=d={trans_dur:.3f}{next_a}")
+                cumulative_offset = offset + durations[i]
+            current_v, current_a = next_v, next_a
+
+        run_ffmpeg([
+            *inputs,
+            "-filter_complex", ";".join(filter_parts),
+            "-map", current_v, "-map", current_a,
+            "-c:v", "libx264", "-preset", "fast", "-crf", "19", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-ar", "24000", "-ac", "1",
+            str(temp_concat),
+        ])
+
+    total_dur = max(0.5, get_duration(temp_concat))
+
+    # Post-production finale : barre de progression globale + musique de fond avec auto-ducking
+    post_inputs = ["-i", str(temp_concat)]
+    v_filter = "[0:v]null[v_final]"
+    if show_progress_bar:
+        # Barre bleu corporate de 6px de haut en bas de l'écran qui progresse de 0 à 1920px
+        v_filter = (
+            f"[0:v]drawbox=x=0:y=1072:w='1920*(t/{total_dur:.3f})':h=8:color=#2563EB@0.95:t=fill[v_final]"
+        )
+
+    if music_path is not None and music_path.exists():
+        post_inputs += ["-stream_loop", "-1", "-i", str(music_path)]
+        # Auto-ducking : la musique baisse automatiquement de volume dès que la voix parle
+        a_filter = (
+            f"[1:a]volume={music_vol:.2f},aformat=sample_rates=24000:channel_layouts=mono[bg_m];"
+            f"[0:a]asplit=2[voice_main][voice_sc];"
+            f"[bg_m][voice_sc]sidechaincompress=threshold=0.02:ratio=6:attack=80:release=600[bg_ducked];"
+            f"[voice_main][bg_ducked]amix=inputs=2:duration=first:dropout_transition=2[a_final]"
+        )
+    else:
+        a_filter = "[0:a]anull[a_final]"
+
+    run_ffmpeg([
+        *post_inputs,
+        "-filter_complex", f"{v_filter};{a_filter}",
+        "-map", "[v_final]", "-map", "[a_final]",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-ar", "44100", "-ac", "2",
+        "-t", f"{total_dur:.3f}",
+        str(out_path),
+    ])
+
+
+def generate_video(
+    workdir: Path,
+    images,
+    slide_configs,
+    voice,
+    speed_pct,
+    pause,
+    silent_duration,
+    presenter_path: Path | None,
+    presenter_style: str,
+    presenter_pos: str,
+    did_api_key: str,
+    music_path: Path | None,
+    music_vol: float,
+    show_subtitles: bool,
+    show_progress_bar: bool,
+    progress,
+):
+    segments, durations = [], []
+    total = len(images)
+
+    # Détourage automatique de l'image de la présentatrice en 1 fois si mode "Buste détouré"
+    active_presenter = presenter_path
+    if presenter_path is not None and presenter_style == "Buste détouré (façon Synthesia)":
+        if presenter_path.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
+            progress.progress(0.05, text="Détourage studio de la présentatrice…")
+            cutout_path = workdir / "presenter_cutout.png"
+            active_presenter = prepare_presenter_cutout(presenter_path, cutout_path)
+
+    for i, (img, cfg) in enumerate(zip(images, slide_configs)):
+        progress.progress(0.10 + (i / total) * 0.75, text=f"Production diapo {i + 1}/{total}…")
+        seg = workdir / f"seg_{i + 1:03d}.mp4"
+        text = (cfg["script"] or "").strip()
+
+        audio, word_timings, slide_presenter = None, [], None
+        if text:
+            audio = workdir / f"voice_{i + 1:03d}.mp3"
+            word_timings = synthesize_with_timings(text, voice, speed_pct, audio)
+            if active_presenter is not None:
+                is_img = active_presenter.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
+                if is_img and did_api_key.strip():
+                    avatar_mp4 = workdir / f"avatar_{i + 1:03d}.mp4"
+                    slide_presenter = generate_talking_avatar_did(active_presenter, audio, did_api_key, avatar_mp4)
+                else:
+                    slide_presenter = active_presenter
+
+        dur = build_segment(
+            workdir, i + 1, img, audio, word_timings, pause, silent_duration,
+            cfg["effect"], cfg["actions"], slide_presenter, presenter_style, presenter_pos,
+            show_subtitles, seg,
+        )
+        segments.append(seg)
+        durations.append(dur)
+
+    progress.progress(0.90, text="Mixage musique, barre de progression et montage final…")
+    final = workdir / "formation_synthesia.mp4"
+    finalize_master_video(
+        segments, durations, slide_configs, music_path, music_vol, show_progress_bar, final
+    )
+    progress.progress(1.0, text="Terminé !")
     return final
 
 
-def render_slide(S, G, i, out: Path):
-    W, H = G["res"]
-    base = fit_to(S["images"][i], W, H)
-    if G["presenter"]:
-        base = add_presenter(base, G["presenter"], G["pres_pos"])
-    text = S["scripts"][i].strip()
-    audio, events, fb = None, [], False
-    if text:
-        v = get_voice(S, text, G["voice"], G["speed"])
-        audio, events, fb = v["path"], v["events"], v["fallback"]
-    adur = audio_duration(audio) if audio else 0.0
-    dur = adur + G["pause"] if audio else G["silent"]
-    steps = resolve_steps(S["steps"][i], S["zones"][i], text, events, adur, dur, G)
-    d = render_segment(base, steps, audio, G["pause"], G["silent"], out)
-    return d, fb
-
-
-def assemble(segments, durations, transition, tdur, out: Path):
-    n = len(segments)
-    if n == 1 or transition == "none":
-        lst = out.with_suffix(".txt")
-        lst.write_text("".join(f"file '{s.as_posix()}'\n" for s in segments), encoding="utf-8")
-        run_ffmpeg(["-f", "concat", "-safe", "0", "-i", str(lst), "-c:v", "copy", "-c:a", "aac", "-b:a", "160k",
-                    "-movflags", "+faststart", str(out)])
-        return
-    inputs, parts, cur_v, cur_a, acc = [], [], "[0:v]", "[0:a]", durations[0]
-    for s in segments:
-        inputs += ["-i", str(s)]
-    for i in range(1, n):
-        td = min(tdur, durations[i - 1] * 0.45, durations[i] * 0.45)
-        off = max(0.0, acc - td)
-        parts.append(f"{cur_v}[{i}:v]xfade=transition={transition}:duration={td:.3f}:offset={off:.3f}[v{i}]")
-        parts.append(f"{cur_a}[{i}:a]acrossfade=d={td:.3f}[a{i}]")
-        acc = off + durations[i]
-        cur_v, cur_a = f"[v{i}]", f"[a{i}]"
-    run_ffmpeg([*inputs, "-filter_complex", ";".join(parts), "-map", cur_v, "-map", cur_a,
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out)])
-
-
-def generate_video(S, G, progress):
-    segs, durs, fallback_slides = [], [], []
-    n = len(S["images"])
-    for i in range(n):
-        progress.progress(i / (n + 1), text=f"Diapo {i + 1}/{n} : voix et effets…")
-        seg = S["workdir"] / f"seg_{i + 1:03d}.mp4"
-        d, fb = render_slide(S, G, i, seg)
-        segs.append(seg)
-        durs.append(d)
-        if fb:
-            fallback_slides.append(i + 1)
-    progress.progress(n / (n + 1), text="Assemblage et transitions…")
-    final = S["workdir"] / "formation.mp4"
-    assemble(segs, durs, G["transition"], G["tdur"], final)
-    progress.progress(1.0, text="Terminé !")
-    return final, fallback_slides
+def extract_phrase_suggestions(script_text: str) -> list[str]:
+    if not script_text.strip():
+        return []
+    chunks = [c.strip() for c in re.split(r"[.!?;:\n]+|,\s+", script_text) if c.strip()]
+    suggestions = ["Dès le début de la diapo"]
+    for c in chunks:
+        snippet = " ".join(c.split()[:5])
+        if snippet not in suggestions:
+            suggestions.append(snippet)
+    return suggestions
 
 
 # --------------------------------------------------------------------------
-# 5. Interface
+# 5. Interface Streamlit
 # --------------------------------------------------------------------------
-def preview_image(S, G, i, active):
-    base = fit_to(S["images"][i], 960, 540)
-    img = base.copy()
-    d = ImageDraw.Draw(img, "RGBA")
-    for zi, z in enumerate(S["zones"][i]):
-        x, y, w, h = z["rect"]
-        d.rectangle([x * 9.6, y * 5.4, (x + w) * 9.6, (y + h) * 5.4], outline=(100, 116, 139, 150), width=1)
-        d.ellipse([x * 9.6 - 2, y * 5.4 - 2, x * 9.6 + 20, y * 5.4 + 20], fill=(100, 116, 139, 220))
-        d.text((x * 9.6 + 9, y * 5.4 + 9), str(zi + 1), fill=(255, 255, 255, 255), font=_font(13), anchor="mm")
-    if active is not None and active < len(S["steps"][i]):
-        s = S["steps"][i][active]
-        zs = S["zones"][i]
-        rect = zs[s["zone"]]["rect"] if 0 <= s["zone"] < len(zs) else s["rect"]
-        img = Image.alpha_composite(img, make_overlay(base, rect, s["style"], ACCENTS[s.get("color") or G["accent"]], active + 1))
-    return img.convert("RGB")
-
-
-def clear_widgets(i):
-    for k in [k for k in st.session_state if k.startswith(f"w{i}_")]:
-        del st.session_state[k]
-
-
-def short(t, n=70):
-    return t if len(t) <= n else t[: n - 1] + "…"
-
-
-st.set_page_config(page_title="Studio PPT → Vidéo", page_icon="🎬", layout="wide")
-st.markdown("<style>.block-container{padding-top:1.5rem;max-width:1400px}</style>", unsafe_allow_html=True)
-st.title("🎬 Studio PPT → Vidéo de formation")
+st.set_page_config(page_title="PPT → Vidéo Synthesia Studio", page_icon="🎬", layout="wide")
+st.title("🎬 Studio E-Learning — Rendu type Synthesia")
 
 with st.sidebar:
-    st.header("🎨 Style")
-    preset_name = st.selectbox("Style de la vidéo", list(PRESETS))
-    with st.expander("Personnaliser"):
-        accent_sel = st.selectbox("Couleur d'accent", ["Selon le style"] + list(ACCENTS))
-        trans_sel = st.selectbox("Transition entre diapos", ["Selon le style"] + list(TRANSITIONS))
-        fx_sel = st.multiselect("Effets utilisés (alternés)", list(STYLES), help="Vide = selon le style")
-        max_steps = st.slider("Mises en avant par diapo (auto)", 1, 5, 3)
-    st.header("🎙️ Voix")
-    voice_label = st.selectbox("Voix", list(VOICES))
-    speed = st.slider("Vitesse (%)", -30, 30, 0, step=5)
-    pause = st.slider("Pause en fin de diapo (s)", 0.0, 3.0, 0.8, step=0.1)
-    st.header("⚙️ Sortie")
-    quality = st.selectbox("Qualité", list(QUALITY))
-    silent = st.slider("Durée d'une diapo sans voix (s)", 1.0, 10.0, 3.0, step=0.5)
-    with st.expander("Photo de la présentatrice (optionnel)"):
-        photo = st.file_uploader("Portrait", type=["png", "jpg", "jpeg", "webp"])
-        pres_pos = st.selectbox("Position", ["Bas droite", "Bas gauche", "Haut droite"])
+    st.header("1. Voix & Sous-titres")
+    voice_label = st.selectbox("Voix off", list(VOICES.keys()))
+    speed = st.slider("Vitesse de la voix (%)", -30, 30, 0, step=5)
+    pause = st.slider("Pause fin de diapo (s)", 0.0, 3.0, 0.8, step=0.1)
+    silent_duration = st.slider("Durée diapo muette (s)", 1.0, 10.0, 3.0, step=0.5)
+    show_subtitles = st.checkbox("Sous-titres dynamiques (mot à mot)", value=True)
+    show_progress_bar = st.checkbox("Barre de progression en bas", value=True)
 
-P = PRESETS[preset_name]
-G = {
-    "voice": VOICES[voice_label], "speed": speed, "pause": pause, "silent": silent, "res": QUALITY[quality],
-    "styles": [STYLES[s] for s in fx_sel] or P["styles"],
-    "accent": P["accent"] if accent_sel == "Selon le style" else accent_sel,
-    "transition": P["transition"] if trans_sel == "Selon le style" else TRANSITIONS[trans_sel],
-    "tdur": P["tdur"] if trans_sel == "Selon le style" else 0.6,
-    "max_steps": max_steps, "presenter": None, "pres_pos": pres_pos,
-}
+    st.divider()
+    st.header("2. Musique de fond (Auto-Ducking)")
+    music_file = st.file_uploader("Musique corporate (MP3 / WAV)", type=["mp3", "wav", "m4a"])
+    music_vol = st.slider("Volume musique (hors parole)", 0.05, 0.50, 0.18, step=0.02)
 
-uploaded = st.file_uploader("① Charge ton PowerPoint (.pptx) ou ton PDF", type=["pptx", "pdf"])
-if not uploaded:
-    st.info("**3 étapes** : ① charge ta présentation · ② relis le texte de la voix off, « Auto » place les mises en "
-            "avant · ③ génère la vidéo. Tout est gratuit.")
-    st.stop()
+    st.divider()
+    st.header("3. Présentatrice")
+    presenter_file = st.file_uploader(
+        "Photo portrait ou vidéo animée",
+        type=["png", "jpg", "jpeg", "webp", "mp4", "mov", "webm"],
+    )
+    presenter_style = st.selectbox(
+        "Intégration visuelle",
+        ["Buste détouré (façon Synthesia)", "Médaillon circulaire"],
+    )
+    presenter_pos = st.selectbox("Position", ["Bas droite", "Bas gauche"])
+    did_api_key = st.text_input("Clé API D-ID (pour synchronisation labiale)", type="password")
 
-file_id = hashlib.md5(uploaded.getvalue()).hexdigest()
-S = st.session_state.get("S")
-if not S or S["file_id"] != file_id:
-    with st.spinner("Conversion des diapos…"):
-        try:
-            workdir, images, scripts, zones = prepare_document(uploaded)
-        except Exception as e:
-            st.error(str(e))
-            st.stop()
-    S = {"file_id": file_id, "workdir": workdir, "images": images, "scripts": scripts, "zones": zones,
-         "steps": [[] for _ in images], "voice": {}, "rot": 0}
-    st.session_state["S"] = S
-    st.session_state["slide"] = 0
-    st.session_state.pop("nav_sel", None)
-    st.session_state.pop("video", None)
-if photo is not None:
-    pp = S["workdir"] / f"presenter_{photo.name}"
-    pp.write_bytes(photo.getvalue())
-    G["presenter"] = pp
+    st.divider()
+    st.header("4. Réglages par défaut")
+    default_effect_label = st.selectbox("Caméra par défaut", list(CAMERA_EFFECTS.keys()), index=0)
+    default_trans_label = st.selectbox("Transition par défaut", list(TRANSITIONS.keys()), index=0)
+    default_trans_dur = st.slider("Durée transition (s)", 0.2, 2.0, 0.6, step=0.1)
 
-n = len(S["images"])
-if n == 0:
-    st.error("Aucune diapo n'a été détectée dans ce fichier.")
-    st.stop()
+uploaded = st.file_uploader("Charge ton PowerPoint (.pptx) ou ton PDF", type=["pptx", "pdf"])
 
-
-def clamp(v):
-    try:
-        v = int(v)
-    except Exception:
-        v = 0
-    return max(0, min(n - 1, v))
-
-
-cur = clamp(st.session_state.get("slide", 0))
-st.session_state["slide"] = cur
-
-
-def go(delta):
-    new = clamp(st.session_state.get("slide", 0) + delta)
-    st.session_state["slide"] = new
-    st.session_state["nav_sel"] = new
-
-
-def jump():
-    st.session_state["slide"] = clamp(st.session_state.get("nav_sel", 0))
-
-
-# ---- ② barre de navigation ----
-top = st.columns([1.5, 6])
-if top[0].button("✨ Auto : toutes les diapos", use_container_width=True,
-                 help="Place automatiquement les mises en avant à partir du texte de la voix off."):
-    for k in range(n):
-        S["steps"][k], S["rot"] = auto_steps(S["scripts"][k], S["zones"][k], G["styles"], G["max_steps"], S["rot"])
-        clear_widgets(k)
-    st.toast("Mises en avant placées : vérifie diapo par diapo.", icon="✨")
-nav = st.columns([1.3, 6, 1.3])
-nav[0].button("◀ Précédente", on_click=go, args=(-1,), disabled=cur == 0, use_container_width=True)
-nav[2].button("Suivante ▶", on_click=go, args=(1,), disabled=cur >= n - 1, use_container_width=True)
-nav[1].selectbox("Diapo", list(range(n)), index=cur, key="nav_sel", on_change=jump, label_visibility="collapsed",
-                 format_func=lambda k: f"Diapo {k + 1} / {n}   ·   {len(S['steps'][k])} mise(s) en avant"
-                 + ("   ·   sans voix" if not S["scripts"][k].strip() else ""))
-
-i = cur
-zones, steps = S["zones"][i], S["steps"][i]
-left, right = st.columns([1.15, 1])
-
-with right:
-    st.markdown("##### 🎙️ Voix off")
-    S["scripts"][i] = st.text_area("Texte lu par la voix", value=S["scripts"][i], key=f"w{i}_script", height=140,
-                                   label_visibility="collapsed")
-    script = S["scripts"][i]
-    st.markdown("##### 🎯 Mises en avant")
-    b = st.columns(3)
-    if b[0].button("✨ Auto", key=f"w{i}_auto", use_container_width=True, help="Propose les mises en avant de cette diapo"):
-        S["steps"][i], S["rot"] = auto_steps(script, zones, G["styles"], G["max_steps"], S["rot"])
-        clear_widgets(i)
-        st.rerun()
-    if b[1].button("➕ Ajouter", key=f"w{i}_add", use_container_width=True):
-        trig = trigger_options(script)
-        used = {s["trigger"] for s in steps}
-        free_trig = next((t for t in trig[1:] if t not in used), trig[0])
-        free_zone = next((z for z in range(len(zones)) if z not in {s["zone"] for s in steps}), FREE_ZONE)
-        steps.append({"trigger": free_trig, "zone": free_zone,
-                      "rect": list(zones[free_zone]["rect"]) if free_zone >= 0 else [20.0, 30.0, 60.0, 20.0],
-                      "style": G["styles"][len(steps) % len(G["styles"])], "color": None, "duration": "auto"})
-        clear_widgets(i)
-        st.rerun()
-    if b[2].button("🗑️ Tout effacer", key=f"w{i}_clr", use_container_width=True, disabled=not steps):
-        S["steps"][i] = []
-        clear_widgets(i)
-        st.rerun()
-
-    triggers = trigger_options(script)
-    zone_opts = list(range(len(zones))) + [FREE_ZONE]
-    for idx, s in enumerate(steps):
-        with st.container(border=True):
-            h = st.columns([8, 1])
-            h[0].markdown(f"**Étape {idx + 1}**")
-            if h[1].button("✕", key=f"w{i}_del{idx}", help="Supprimer cette étape"):
-                steps.pop(idx)
-                clear_widgets(i)
-                st.rerun()
-            c = st.columns([2.2, 1.7, 1.3])
-            t_opts = triggers if s["trigger"] in triggers else [s["trigger"]] + triggers
-            s["trigger"] = c[0].selectbox("Quand la voix dit…", t_opts, index=t_opts.index(s["trigger"]),
-                                          format_func=short, key=f"w{i}_t{idx}")
-            z_idx = zone_opts.index(s["zone"]) if s["zone"] in zone_opts else len(zone_opts) - 1
-            s["zone"] = c[1].selectbox("Zone", zone_opts, index=z_idx, key=f"w{i}_z{idx}",
-                                       format_func=lambda z: "Zone libre" if z == FREE_ZONE else f"{z + 1} · {short(zones[z]['text'], 26)}")
-            names = list(STYLES)
-            cur_name = STYLE_NAMES.get(s["style"], names[0])
-            s["style"] = STYLES[c[2].selectbox("Effet", names, index=names.index(cur_name), key=f"w{i}_s{idx}")]
-            if s["zone"] == FREE_ZONE:
-                x, y, w, h_ = s["rect"]
-                x0, y0 = max(0, min(99, int(x))), max(0, min(99, int(y)))
-                xr = st.slider("Position horizontale (%)", 0, 100, (x0, max(x0 + 1, min(100, int(x + w)))), key=f"w{i}_x{idx}")
-                yr = st.slider("Position verticale (%)", 0, 100, (y0, max(y0 + 1, min(100, int(y + h_)))), key=f"w{i}_y{idx}")
-                s["rect"] = [float(xr[0]), float(yr[0]), float(max(2, xr[1] - xr[0])), float(max(2, yr[1] - yr[0]))]
-            with st.expander("Options"):
-                o = st.columns(2)
-                col_opts = ["Couleur du style"] + list(ACCENTS)
-                cc = o[0].selectbox("Couleur", col_opts, index=col_opts.index(s["color"]) if s.get("color") in ACCENTS else 0,
-                                    key=f"w{i}_c{idx}")
-                s["color"] = None if cc == "Couleur du style" else cc
-                d_names = list(DURATIONS)
-                cur_d = next((k for k, v in DURATIONS.items() if v == s.get("duration", "auto")), d_names[0])
-                s["duration"] = DURATIONS[o[1].selectbox("Maintien", d_names, index=d_names.index(cur_d), key=f"w{i}_d{idx}")]
-
-    if not zones:
-        st.caption("Aucune zone de texte détectée (PDF image ?) : utilise « Zone libre » pour entourer un élément.")
-    if st.button("▶ Aperçu vidéo de cette diapo", key=f"w{i}_prev", type="secondary", use_container_width=True):
-        with st.spinner("Génération de l'aperçu (la voix est mise en cache pour la suite)…"):
+if uploaded:
+    file_id = hashlib.md5(uploaded.getvalue()).hexdigest()
+    if st.session_state.get("file_id") != file_id:
+        for k in ("file_id", "workdir", "images", "video"):
+            st.session_state.pop(k, None)
+        with st.spinner("Extraction des diapositives en haute définition…"):
             try:
-                out = S["workdir"] / f"preview_{i}.mp4"
-                _, fb = render_slide(S, G, i, out)
-                st.video(out.read_bytes())
-                if fb:
-                    st.warning("Voix de secours utilisée (le service Microsoft n'a pas répondu).")
+                workdir, images, scripts = prepare_document(uploaded)
             except Exception as e:
-                st.error(f"Échec de l'aperçu : {e}")
+                st.error(str(e))
+                st.stop()
+        st.session_state.update(file_id=file_id, workdir=workdir, images=images)
+        for i, s in enumerate(scripts):
+            st.session_state[f"script_{file_id}_{i}"] = s
+            st.session_state[f"actions_{file_id}_{i}"] = []
 
-with left:
-    active = None
-    if steps:
-        active = st.radio("Aperçu de l'étape", list(range(len(steps))), horizontal=True, key=f"w{i}_active",
-                          format_func=lambda k: f"Étape {k + 1}")
-    st.image(preview_image(S, G, i, active), use_container_width=True)
-    st.caption("Les cadres numérotés sont les zones détectées. Pour entourer autre chose (image, schéma), "
-               "choisis « Zone libre » dans l'étape.")
+    images = st.session_state["images"]
+    workdir = st.session_state["workdir"]
 
-# ---- ③ génération ----
-st.divider()
-mute = sum(1 for t in S["scripts"] if not t.strip())
-if mute:
-    st.caption(f"{mute} diapo(s) sans texte : elles seront affichées {silent:g} s sans voix.")
-if st.button("③ 🎬 Générer la vidéo complète", type="primary", use_container_width=True):
-    progress = st.progress(0.0, text="Initialisation…")
-    try:
-        final, fb_slides = generate_video(S, G, progress)
-        st.session_state["video"] = final.read_bytes()
-        if fb_slides:
-            st.warning("Voix de secours (Google) utilisée sur les diapos : " + ", ".join(map(str, fb_slides))
-                       + ". Relance plus tard pour retrouver la voix choisie.")
-    except Exception as e:
-        st.error(f"Échec de la génération : {e}")
+    slide_configs = []
+    CANVAS_W, CANVAS_H = 560, 315
 
-if st.session_state.get("video"):
-    st.success("Vidéo prête !")
-    st.video(st.session_state["video"])
-    st.download_button("⬇️ Télécharger la vidéo (MP4)", st.session_state["video"],
-                       file_name=Path(uploaded.name).stem + ".mp4", mime="video/mp4", use_container_width=True)
+    for i, img in enumerate(images):
+        actions_key = f"actions_{file_id}_{i}"
+        if actions_key not in st.session_state:
+            st.session_state[actions_key] = []
+        actions_list = st.session_state[actions_key]
+
+        with st.container(border=True):
+            c_img, c_ctrl = st.columns([1.25, 1.75])
+
+            with c_ctrl:
+                e_col1, e_col2, e_col3 = st.columns([2, 2, 1])
+                eff_key = f"eff_{file_id}_{i}"
+                if eff_key not in st.session_state:
+                    st.session_state[eff_key] = default_effect_label
+                chosen_eff = e_col1.selectbox("🎥 Mouvement caméra", list(CAMERA_EFFECTS.keys()), key=eff_key)
+
+                if i > 0:
+                    tr_key = f"tr_{file_id}_{i}"
+                    trd_key = f"trd_{file_id}_{i}"
+                    if tr_key not in st.session_state:
+                        st.session_state[tr_key] = default_trans_label
+                    if trd_key not in st.session_state:
+                        st.session_state[trd_key] = default_trans_dur
+
+                    chosen_tr = e_col2.selectbox(f"✨ Transition ({i} → {i + 1})", list(TRANSITIONS.keys()), key=tr_key)
+                    chosen_trd = e_col3.number_input("Durée (s)", 0.2, 2.5, step=0.1, key=trd_key)
+                else:
+                    e_col2.caption("Première diapositive")
+                    chosen_tr, chosen_trd = "Aucune (cut net)", 0.0
+
+                script_txt = st.text_area(
+                    f"🎙️ Texte voix off — Diapo {i + 1}",
+                    key=f"script_{file_id}_{i}",
+                    height=105,
+                )
+
+                st.markdown("**🎯 Mises en avant synchronisées sur le texte**")
+                suggestions = extract_phrase_suggestions(script_txt)
+
+                if st.button("➕ Ajouter une mise en avant", key=f"add_act_{file_id}_{i}"):
+                    default_trig = (
+                        suggestions[min(len(actions_list) + 1, len(suggestions) - 1)] if suggestions else ""
+                    )
+                    actions_list.append({
+                        "style": "spotlight_soft",
+                        "color": "Bleu Corporate (#2563EB)",
+                        "trigger_phrase": default_trig,
+                        "duration_mode": "until_next",
+                        "x": 20.0, "y": 30.0, "w": 60.0, "h": 20.0,
+                    })
+                    st.session_state[f"active_step_{file_id}_{i}"] = len(actions_list) - 1
+                    st.rerun()
+
+                updated_actions = []
+                for idx, act in enumerate(actions_list):
+                    title_preview = act.get("trigger_phrase") or "Début de diapo"
+                    with st.expander(f"Étape {idx + 1} — Quand la voix dit : « {title_preview} »", expanded=True):
+                        t_col1, t_col2 = st.columns([1.4, 1.6])
+                        pick_options = ["✍️ Saisir un mot / passage exact..."] + suggestions
+                        picked = t_col1.selectbox(
+                            "Segment déclencheur",
+                            pick_options,
+                            index=pick_options.index(act["trigger_phrase"]) if act.get("trigger_phrase") in pick_options else 0,
+                            key=f"pick_{file_id}_{i}_{idx}",
+                        )
+                        custom_val = (
+                            "" if picked == "Dès le début de la diapo"
+                            else (picked if picked != "✍️ Saisir un mot / passage exact..." else act.get("trigger_phrase", ""))
+                        )
+                        trigger_phrase = t_col2.text_input(
+                            "Mot ou groupe de mots exact",
+                            value=custom_val,
+                            placeholder="Ex: équipement de protection",
+                            key=f"trig_{file_id}_{i}_{idx}",
+                        )
+
+                        r2_c1, r2_c2, r2_c3, r2_c4 = st.columns([2, 1.4, 1.8, 0.4])
+                        style_labels = list(PRO_CALLOUT_STYLES.keys())
+                        cur_style_idx = list(PRO_CALLOUT_STYLES.values()).index(act["style"])
+                        chosen_st = r2_c1.selectbox("Effet", style_labels, index=cur_style_idx, key=f"st_{file_id}_{i}_{idx}")
+
+                        chosen_col = r2_c2.selectbox(
+                            "Couleur", list(ACCENT_COLORS.keys()),
+                            index=list(ACCENT_COLORS.keys()).index(act["color"]),
+                            key=f"col_{file_id}_{i}_{idx}",
+                        )
+
+                        dur_labels = list(DURATION_MODES.keys())
+                        cur_dur_idx = list(DURATION_MODES.values()).index(act.get("duration_mode", "until_next"))
+                        chosen_dur_mode = r2_c3.selectbox("Maintien", dur_labels, index=cur_dur_idx, key=f"dm_{file_id}_{i}_{idx}")
+
+                        if r2_c4.button("🗑️", key=f"del_{file_id}_{i}_{idx}", help="Supprimer"):
+                            actions_list.pop(idx)
+                            st.rerun()
+
+                        updated_actions.append({
+                            **act,
+                            "style": PRO_CALLOUT_STYLES[chosen_st],
+                            "color": chosen_col,
+                            "trigger_phrase": trigger_phrase,
+                            "duration_mode": DURATION_MODES[chosen_dur_mode],
+                        })
+
+                st.session_state[actions_key] = updated_actions
+
+            with c_img:
+                st.markdown(f"**Diapo {i + 1}**")
+                if updated_actions:
+                    step_labels = [f"Étape {k + 1}" for k in range(len(updated_actions))]
+                    active_idx = st.radio(
+                        "Sélectionne l'étape à entourer sur l'image :",
+                        options=list(range(len(updated_actions))),
+                        format_func=lambda k: step_labels[k],
+                        horizontal=True,
+                        key=f"active_step_{file_id}_{i}",
+                    )
+                    st.caption("✏️ Entoure l'élément à la souris sur la diapo.")
+
+                    bg_pil = build_canvas_background(img, updated_actions, None, CANVAS_W, CANVAS_H)
+                    canvas_res = st_canvas(
+                        fill_color="rgba(37, 99, 235, 0.2)",
+                        stroke_width=4,
+                        stroke_color="#2563EB",
+                        background_image=bg_pil,
+                        update_streamlit=True,
+                        height=CANVAS_H,
+                        width=CANVAS_W,
+                        drawing_mode="freedraw",
+                        key=f"canvas_{file_id}_{i}_{active_idx}_{len(updated_actions)}",
+                    )
+
+                    if canvas_res.json_data is not None:
+                        objs = canvas_res.json_data.get("objects", [])
+                        if objs:
+                            last_obj = objs[-1]
+                            raw_x = float(last_obj.get("left", 0))
+                            raw_y = float(last_obj.get("top", 0))
+                            raw_w = float(last_obj.get("width", 40)) * float(last_obj.get("scaleX", 1.0))
+                            raw_h = float(last_obj.get("height", 25)) * float(last_obj.get("scaleY", 1.0))
+
+                            updated_actions[active_idx]["x"] = max(0.0, min(98.0, (raw_x / CANVAS_W) * 100.0))
+                            updated_actions[active_idx]["y"] = max(0.0, min(98.0, (raw_y / CANVAS_H) * 100.0))
+                            updated_actions[active_idx]["w"] = max(2.0, min(100.0, (raw_w / CANVAS_W) * 100.0))
+                            updated_actions[active_idx]["h"] = max(2.0, min(100.0, (raw_h / CANVAS_H) * 100.0))
+                            st.session_state[actions_key] = updated_actions
+                else:
+                    st.image(str(img), use_container_width=True)
+                    st.caption("Clique sur « ➕ Ajouter une mise en avant » à droite pour entourer un élément.")
+
+            slide_configs.append({
+                "script": script_txt,
+                "effect": CAMERA_EFFECTS[chosen_eff],
+                "transition": TRANSITIONS[chosen_tr],
+                "trans_dur": chosen_trd,
+                "actions": updated_actions,
+            })
+
+    if st.button("🎬 Générer la vidéo finale (Studio)", type="primary", use_container_width=True):
+        presenter_path = None
+        if presenter_file is not None:
+            presenter_path = workdir / f"presenter_{presenter_file.name}"
+            presenter_path.write_bytes(presenter_file.getvalue())
+
+        music_path = None
+        if music_file is not None:
+            music_path = workdir / f"bg_{music_file.name}"
+            music_path.write_bytes(music_file.getvalue())
+
+        progress = st.progress(0.0, text="Initialisation…")
+        try:
+            final = generate_video(
+                workdir, images, slide_configs, VOICES[voice_label], speed, pause,
+                silent_duration, presenter_path, presenter_style, presenter_pos,
+                did_api_key, music_path, music_vol, show_subtitles, show_progress_bar, progress,
+            )
+            st.session_state["video"] = final.read_bytes()
+        except Exception as e:
+            st.error(f"Échec de la génération : {e}")
+
+    if st.session_state.get("video"):
+        st.success("Vidéo générée avec succès !")
+        st.video(st.session_state["video"])
+        st.download_button(
+            "⬇️ Télécharger la vidéo (MP4 HD)",
+            st.session_state["video"],
+            file_name=Path(uploaded.name).stem + "_synthesia.mp4",
+            mime="video/mp4",
+        )
