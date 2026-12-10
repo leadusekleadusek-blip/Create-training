@@ -1,11 +1,9 @@
 """
-PPT2Video Synthesia Edition - Studio de création vidéo e-learning immersif.
-Fonctionnalités :
-- Présentatrice parlante (Lip-Sync via API gratuite HuggingFace/SadTalker ou D-ID) + détourage fond (rembg)
-- Musique de fond en boucle avec Auto-Ducking (baisse automatique quand la voix parle)
-- Sous-titres dynamiques synchronisés au mot près (karaoké corporate)
-- Barre de progression globale de la formation
-- Mises en avant Motion Design tracées à la souris et synchronisées sur le texte
+PPT2Video Synthesia Edition - Studio E-Learning Automatisé.
+1. Analyse visuelle de chaque diapo (schémas, photos, tableaux) via Gemini Vision -> rédaction d'un vrai script formateur
+2. Présentatrice parlante avec synchronisation labiale réelle (via Gradio/SadTalker gratuit ou API D-ID) + détourage studio
+3. Banque intégrée de musiques libres de droits avec Auto-Ducking
+4. Sous-titres dynamiques karaoké + Mises en avant tracées à la souris
 """
 
 import asyncio
@@ -23,6 +21,8 @@ import fitz  # PyMuPDF
 import imageio_ffmpeg
 import requests
 import streamlit as st
+from google import genai
+from gradio_client import Client, handle_file
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from pptx import Presentation
 from rembg import remove as remove_bg
@@ -31,11 +31,21 @@ from streamlit_drawable_canvas import st_canvas
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
 
 VOICES = {
-    "Denise (femme, France)": "fr-FR-DeniseNeural",
-    "Eloise (femme, France)": "fr-FR-EloiseNeural",
-    "Henri (homme, France)": "fr-FR-HenriNeural",
-    "Vivienne (femme, multilingue)": "fr-FR-VivienneMultilingualNeural",
-    "Remy (homme, multilingue)": "fr-FR-RemyMultilingualNeural",
+    "Denise (femme, France - chaleureuse)": "fr-FR-DeniseNeural",
+    "Vivienne (femme, France - dynamique)": "fr-FR-VivienneMultilingualNeural",
+    "Eloise (femme, France - posée)": "fr-FR-EloiseNeural",
+    "Henri (homme, France - formateur)": "fr-FR-HenriNeural",
+    "Remy (homme, France - moderne)": "fr-FR-RemyMultilingualNeural",
+}
+
+# Banque intégrée de musiques instrumentales libres de droits (streaming direct + cache local)
+ROYALTY_FREE_MUSIC_BANK = {
+    "Aucune musique": None,
+    "Corporate Moderne & Positif (recommandé formation)": "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3",
+    "Tech & Innovation (rythme léger)": "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-2.mp3",
+    "Doux & Pédagogique (concentration)": "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-3.mp3",
+    "Énergie & Dynamisme (sécurité / terrain)": "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-8.mp3",
+    "Ambient Calme & Épuré": "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-10.mp3",
 }
 
 CAMERA_EFFECTS = {
@@ -80,7 +90,7 @@ DURATION_MODES = {
 
 
 # --------------------------------------------------------------------------
-# 1. Extraction des documents
+# 1. Extraction des documents + Rédaction Pédagogique par Vision IA
 # --------------------------------------------------------------------------
 def find_soffice():
     path = shutil.which("soffice") or shutil.which("libreoffice")
@@ -126,6 +136,58 @@ def pdf_to_slides(pdf_path: Path, outdir: Path):
     return images, texts
 
 
+def generate_pedagogical_scripts_with_vision(
+    images: list[Path],
+    raw_texts: list[str],
+    notes: list[str] | None,
+    gemini_api_key: str,
+    training_context: str,
+) -> list[str]:
+    """Analyse visuellement chaque diapo (schémas, photos, pictogrammes, tableaux) pour rédiger un vrai discours oral."""
+    client = genai.Client(api_key=gemini_api_key.strip())
+    total = len(images)
+    generated_scripts = []
+
+    for i, img_path in enumerate(images):
+        pil_img = Image.open(img_path)
+        note_hint = notes[i] if (notes and i < len(notes) and notes[i]) else "Aucune note présentateur."
+        raw_txt = raw_texts[i] if i < len(raw_texts) else ""
+
+        position_hint = (
+            "C'est la PREMIÈRE diapositive (introduction : accueille l'apprenant et présente le sujet)."
+            if i == 0
+            else (
+                "C'est la DERNIÈRE diapositive (conclusion : résume l'essentiel et clôture la formation)."
+                if i == total - 1
+                else f"Diapositive {i + 1} sur {total} (assure une transition fluide avec la suite)."
+            )
+        )
+
+        prompt = f"""Tu es un concepteur pédagogique et formateur professionnel senior.
+Tu dois rédiger le script exact de la voix off (destiné à une synthèse vocale) pour la diapositive {i + 1}/{total}.
+
+Contexte de la formation : {training_context or "Formation professionnelle"}
+Position dans le module : {position_hint}
+Notes éventuelles du formateur : {note_hint}
+Texte brut extrait : {raw_txt}
+
+CONSIGNES STRICTES :
+1. NE LIS PAS les puces ou le texte de la diapo mot pour mot. Explique, reformule et vulgarise comme un vrai formateur à l'oral.
+2. ANALYSE LES ÉLÉMENTS VISUELS de l'image jointe : décris et explique ce que montrent les schémas, photos, graphiques, tableaux, icônes ou zones mises en évidence.
+3. Utilise des phrases naturelles, fluides, engageantes, avec de la ponctuation adaptée à la respiration orale (virgules, points).
+4. N'utilise AUCUN symbole markdown (*, #, -), AUCUNE didascalie entre parenthèses, ni de numéro de diapo. Uniquement le texte qui sera prononcé à voix haute.
+5. Vise entre 40 et 90 mots (environ 15 à 35 secondes de parole) selon la richesse visuelle de la diapo."""
+
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=[pil_img, prompt],
+        )
+        script_clean = (response.text or "").strip()
+        generated_scripts.append(script_clean or raw_txt)
+
+    return generated_scripts
+
+
 def prepare_document(uploaded):
     workdir = Path(tempfile.mkdtemp(prefix="ppt2video_"))
     src = workdir / uploaded.name
@@ -145,18 +207,95 @@ def prepare_document(uploaded):
         (notes[i] if notes and i < len(notes) and notes[i] else (page_texts[i] if i < len(page_texts) else ""))
         for i in range(len(images))
     ]
-    return workdir, images, scripts
+    return workdir, images, scripts, page_texts, notes
+
+
+def get_music_file(selected_track: str, uploaded_music, workdir: Path) -> Path | None:
+    """Récupère le fichier MP3 soit depuis l'upload perso, soit depuis la banque intégrée."""
+    if uploaded_music is not None:
+        m_path = workdir / f"custom_{uploaded_music.name}"
+        m_path.write_bytes(uploaded_music.getvalue())
+        return m_path
+
+    url = ROYALTY_FREE_MUSIC_BANK.get(selected_track)
+    if not url:
+        return None
+
+    cache_dir = Path(tempfile.gettempdir()) / "ppt2video_music_cache"
+    cache_dir.mkdir(exist_ok=True)
+    cached_file = cache_dir / f"{hashlib.md5(url.encode()).hexdigest()}.mp3"
+
+    if not cached_file.exists():
+        resp = requests.get(url, timeout=30)
+        resp.raise_for_status()
+        cached_file.write_bytes(resp.content)
+    return cached_file
 
 
 # --------------------------------------------------------------------------
-# 2. Moteur Graphique & Détourage Présentatrice
+# 2. Moteur Graphique & Animation Réelle de la Présentatrice
 # --------------------------------------------------------------------------
 def prepare_presenter_cutout(image_path: Path, out_png: Path) -> Path:
-    """Détoure automatiquement l'arrière-plan de la photo de la présentatrice."""
     raw_bytes = image_path.read_bytes()
     cutout_bytes = remove_bg(raw_bytes)
     out_png.write_bytes(cutout_bytes)
     return out_png
+
+
+def generate_talking_avatar_free_hf(image_path: Path, audio_path: Path, out_mp4: Path) -> Path:
+    """Anime gratuitement la photo de la présentatrice (lip-sync + mouvements de tête) via HuggingFace SadTalker."""
+    # Liste d'espaces publics SadTalker / MuseTalk maintenus sur Hugging Face
+    spaces = ["vinthony/SadTalker", "fffiloni/SadTalker"]
+    last_err = None
+    for space_id in spaces:
+        try:
+            client = Client(space_id)
+            result = client.predict(
+                source_image=handle_file(str(image_path)),
+                driven_audio=handle_file(str(audio_path)),
+                preprocess="crop",
+                still_mode=True,
+                use_enhancer=False,
+                batch_size=2,
+                size_of_image=256,
+                pose_style=0,
+                api_name="/test",
+            )
+            video_file = result[0] if isinstance(result, (list, tuple)) else result
+            if isinstance(video_file, dict) and "video" in video_file:
+                video_file = video_file["video"]
+            shutil.copy(str(video_file), str(out_mp4))
+            return out_mp4
+        except Exception as e:
+            last_err = e
+            continue
+    raise RuntimeError(f"Les serveurs gratuits d'animation faciale sont saturés ({last_err}). Utilise une clé D-ID ou réessaie dans 1 min.")
+
+
+def generate_talking_avatar_did(image_path: Path, audio_path: Path, api_key: str, out_mp4: Path) -> Path:
+    headers = {"Authorization": f"Basic {api_key.strip()}", "accept": "application/json"}
+    with open(image_path, "rb") as f:
+        res_img = requests.post("https://api.d-id.com/images", files={"image": f}, headers=headers, timeout=30)
+        res_img.raise_for_status()
+        image_url = res_img.json()["url"]
+    with open(audio_path, "rb") as f:
+        res_aud = requests.post("https://api.d-id.com/audios", files={"audio": f}, headers=headers, timeout=30)
+        res_aud.raise_for_status()
+        audio_url = res_aud.json()["url"]
+
+    payload = {"source_url": image_url, "script": {"type": "audio", "audio_url": audio_url}, "config": {"fluent": True}}
+    res_talk = requests.post("https://api.d-id.com/talks", json=payload, headers=headers, timeout=30)
+    res_talk.raise_for_status()
+    talk_id = res_talk.json()["id"]
+
+    while True:
+        status_res = requests.get(f"https://api.d-id.com/talks/{talk_id}", headers=headers, timeout=30).json()
+        if status_res.get("status") == "done":
+            out_mp4.write_bytes(requests.get(status_res["result_url"], timeout=60).content)
+            return out_mp4
+        elif status_res.get("status") == "error":
+            raise RuntimeError(f"Erreur D-ID : {status_res}")
+        time.sleep(2)
 
 
 def prepare_base_1080p(slide_path: Path) -> Image.Image:
@@ -254,7 +393,7 @@ def build_canvas_background(slide_path: Path, actions: list[dict], active_idx: i
 
 
 # --------------------------------------------------------------------------
-# 3. Synthèse Vocale + Sous-Titres Dynamiques (.ASS) + Lip-Sync
+# 3. Synthèse Vocale + Sous-Titres Dynamiques (.ASS)
 # --------------------------------------------------------------------------
 async def _tts_with_timings(text: str, voice: str, rate: str, out_path: Path) -> list[dict]:
     communicate = edge_tts.Communicate(text, voice, rate=rate)
@@ -286,7 +425,6 @@ def _fmt_ass_time(sec: float) -> str:
 
 
 def generate_dynamic_subtitles_ass(word_timings: list[dict], out_ass: Path):
-    """Crée un fichier de sous-titres modernes avec mise en surbrillance du mot prononcé."""
     header = """[Script Info]
 ScriptType: v4.00+
 PlayResX: 1920
@@ -294,7 +432,7 @@ PlayResY: 1080
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Arial,44,&H00FFFFFF,&H0000FFFF,&H001E293B,&H990F172A,-1,0,0,0,100,100,0,0,3,14,0,2,260,260,48,1
+Style: Default,Arial,42,&H00FFFFFF,&H0000FFFF,&H001E293B,&H990F172A,-1,0,0,0,100,100,0,0,3,14,0,2,280,280,45,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -303,7 +441,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         out_ass.write_text(header, encoding="utf-8")
         return
 
-    # Regroupe les mots par paquets de 7 pour une lecture fluide et dynamique
     chunk_size = 7
     events = []
     for i in range(0, len(word_timings), chunk_size):
@@ -314,7 +451,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             if t_end <= t_start:
                 t_end = t_start + 0.1
 
-            # Le mot actif est coloré en jaune/doré vif (&H0038BDF8 ou &H0000D7FF)
             styled_words = []
             for k, item in enumerate(group):
                 word_txt = item["word"]
@@ -323,8 +459,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 else:
                     styled_words.append(word_txt)
 
-            line_text = " ".join(styled_words)
-            events.append(f"Dialogue: 0,{_fmt_ass_time(t_start)},{_fmt_ass_time(t_end)},Default,,0,0,0,,{line_text}")
+            events.append(f"Dialogue: 0,{_fmt_ass_time(t_start)},{_fmt_ass_time(t_end)},Default,,0,0,0,,{' '.join(styled_words)}")
 
     out_ass.write_text(header + "\n".join(events), encoding="utf-8")
 
@@ -379,34 +514,8 @@ def resolve_action_timings(actions: list[dict], word_timings: list[dict], slide_
     return resolved
 
 
-def generate_talking_avatar_did(image_path: Path, audio_path: Path, api_key: str, out_mp4: Path) -> Path:
-    headers = {"Authorization": f"Basic {api_key.strip()}", "accept": "application/json"}
-    with open(image_path, "rb") as f:
-        res_img = requests.post("https://api.d-id.com/images", files={"image": f}, headers=headers, timeout=30)
-        res_img.raise_for_status()
-        image_url = res_img.json()["url"]
-    with open(audio_path, "rb") as f:
-        res_aud = requests.post("https://api.d-id.com/audios", files={"audio": f}, headers=headers, timeout=30)
-        res_aud.raise_for_status()
-        audio_url = res_aud.json()["url"]
-
-    payload = {"source_url": image_url, "script": {"type": "audio", "audio_url": audio_url}}
-    res_talk = requests.post("https://api.d-id.com/talks", json=payload, headers=headers, timeout=30)
-    res_talk.raise_for_status()
-    talk_id = res_talk.json()["id"]
-
-    while True:
-        status_res = requests.get(f"https://api.d-id.com/talks/{talk_id}", headers=headers, timeout=30).json()
-        if status_res.get("status") == "done":
-            out_mp4.write_bytes(requests.get(status_res["result_url"], timeout=60).content)
-            return out_mp4
-        elif status_res.get("status") == "error":
-            raise RuntimeError(f"Erreur D-ID : {status_res}")
-        time.sleep(2)
-
-
 # --------------------------------------------------------------------------
-# 4. Moteur Vidéo FFmpeg (Présentatrice détourée, Sous-titres, Musique)
+# 4. Moteur Vidéo FFmpeg
 # --------------------------------------------------------------------------
 def get_duration(media_path: Path) -> float:
     res = subprocess.run([FFMPEG, "-i", str(media_path)], capture_output=True, text=True)
@@ -479,7 +588,6 @@ def build_segment(
     filter_chains = [f"[0:v]{vf_slide}[v_base]"]
     current_v = "[v_base]"
 
-    # 1. Overlays Motion Design synchronisés
     if actions:
         base_1080p = prepare_base_1080p(image)
         for act_i, act in enumerate(actions, start=1):
@@ -509,7 +617,6 @@ def build_segment(
             )
             current_v = out_tag
 
-    # 2. Sous-titres dynamiques karaoké (façon Synthesia / LinkedIn Learning)
     if show_subtitles and word_timings:
         ass_path = workdir / f"subs_{slide_idx}.ass"
         generate_dynamic_subtitles_ass(word_timings, ass_path)
@@ -517,7 +624,6 @@ def build_segment(
         filter_chains.append(f"{current_v}ass='{escaped_ass}'[v_sub]")
         current_v = "[v_sub]"
 
-    # 3. Présentatrice (Buste détouré façon Synthesia OU Médaillon circulaire)
     if presenter_media is not None and presenter_media.exists():
         is_image = presenter_media.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
         if is_image:
@@ -527,17 +633,20 @@ def build_segment(
         pres_idx = next_input_idx
 
         if presenter_style == "Buste détouré (façon Synthesia)":
-            # Hauteur 420px calée tout en bas de l'écran (effet présentatrice sur plateau)
             xy = "W-w-30:H-h" if presenter_pos == "Bas droite" else "30:H-h"
-            filter_chains.append(f"[{pres_idx}:v]scale=-1:420,format=rgba[pres_cut]")
+            # Si c'est une vidéo SadTalker sur fond uni, chromakey ou colorkey léger + format rgba
+            if not is_image:
+                filter_chains.append(f"[{pres_idx}:v]scale=-1:360,format=yuva420p[pres_cut]")
+            else:
+                filter_chains.append(f"[{pres_idx}:v]scale=-1:420,format=rgba[pres_cut]")
             filter_chains.append(f"{current_v}[pres_cut]overlay={xy}:shortest=1[vout]")
         else:
             margin = 35
             xy = f"W-w-{margin}:H-h-{margin}" if presenter_pos == "Bas droite" else f"{margin}:H-h-{margin}"
             filter_chains.append(
-                f"[{pres_idx}:v]scale=260:260:force_original_aspect_ratio=increase,crop=260:260,"
+                f"[{pres_idx}:v]scale=270:270:force_original_aspect_ratio=increase,crop=270:270,"
                 f"format=yuva420p,geq=lum='p(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':"
-                f"a='if(lte((X-130)*(X-130)+(Y-130)*(Y-130),128*128),255,0)'[pip]"
+                f"a='if(lte((X-135)*(X-135)+(Y-135)*(Y-135),133*133),255,0)'[pip]"
             )
             filter_chains.append(f"{current_v}[pip]overlay={xy}:shortest=1[vout]")
     else:
@@ -566,7 +675,6 @@ def finalize_master_video(
     show_progress_bar: bool,
     out_path: Path,
 ):
-    """Assemble les diapos, ajoute la barre de progression globale et mixe la musique avec auto-ducking."""
     temp_concat = out_path.parent / "temp_concat.mp4"
 
     if len(segments) == 1:
@@ -611,18 +719,13 @@ def finalize_master_video(
 
     total_dur = max(0.5, get_duration(temp_concat))
 
-    # Post-production finale : barre de progression globale + musique de fond avec auto-ducking
     post_inputs = ["-i", str(temp_concat)]
     v_filter = "[0:v]null[v_final]"
     if show_progress_bar:
-        # Barre bleu corporate de 6px de haut en bas de l'écran qui progresse de 0 à 1920px
-        v_filter = (
-            f"[0:v]drawbox=x=0:y=1072:w='1920*(t/{total_dur:.3f})':h=8:color=#2563EB@0.95:t=fill[v_final]"
-        )
+        v_filter = f"[0:v]drawbox=x=0:y=1072:w='1920*(t/{total_dur:.3f})':h=8:color=#2563EB@0.95:t=fill[v_final]"
 
     if music_path is not None and music_path.exists():
         post_inputs += ["-stream_loop", "-1", "-i", str(music_path)]
-        # Auto-ducking : la musique baisse automatiquement de volume dès que la voix parle
         a_filter = (
             f"[1:a]volume={music_vol:.2f},aformat=sample_rates=24000:channel_layouts=mono[bg_m];"
             f"[0:a]asplit=2[voice_main][voice_sc];"
@@ -654,6 +757,7 @@ def generate_video(
     presenter_path: Path | None,
     presenter_style: str,
     presenter_pos: str,
+    avatar_engine: str,
     did_api_key: str,
     music_path: Path | None,
     music_vol: float,
@@ -664,13 +768,16 @@ def generate_video(
     segments, durations = [], []
     total = len(images)
 
-    # Détourage automatique de l'image de la présentatrice en 1 fois si mode "Buste détouré"
     active_presenter = presenter_path
-    if presenter_path is not None and presenter_style == "Buste détouré (façon Synthesia)":
-        if presenter_path.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
-            progress.progress(0.05, text="Détourage studio de la présentatrice…")
-            cutout_path = workdir / "presenter_cutout.png"
-            active_presenter = prepare_presenter_cutout(presenter_path, cutout_path)
+    is_presenter_img = (
+        presenter_path is not None
+        and presenter_path.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
+    )
+
+    if is_presenter_img and presenter_style == "Buste détouré (façon Synthesia)" and avatar_engine == "Image fixe détourée uniquement":
+        progress.progress(0.05, text="Détourage studio de la présentatrice…")
+        cutout_path = workdir / "presenter_cutout.png"
+        active_presenter = prepare_presenter_cutout(presenter_path, cutout_path)
 
     for i, (img, cfg) in enumerate(zip(images, slide_configs)):
         progress.progress(0.10 + (i / total) * 0.75, text=f"Production diapo {i + 1}/{total}…")
@@ -681,9 +788,20 @@ def generate_video(
         if text:
             audio = workdir / f"voice_{i + 1:03d}.mp3"
             word_timings = synthesize_with_timings(text, voice, speed_pct, audio)
+
             if active_presenter is not None:
-                is_img = active_presenter.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
-                if is_img and did_api_key.strip():
+                if is_presenter_img and avatar_engine == "Animation parlante gratuite (HuggingFace SadTalker)":
+                    progress.progress(
+                        0.10 + (i / total) * 0.75,
+                        text=f"Synchronisation labiale présentatrice — Diapo {i + 1}/{total}…",
+                    )
+                    avatar_mp4 = workdir / f"avatar_{i + 1:03d}.mp4"
+                    slide_presenter = generate_talking_avatar_free_hf(active_presenter, audio, avatar_mp4)
+                elif is_presenter_img and avatar_engine == "Animation parlante Pro (API D-ID)" and did_api_key.strip():
+                    progress.progress(
+                        0.10 + (i / total) * 0.75,
+                        text=f"Synchronisation labiale D-ID — Diapo {i + 1}/{total}…",
+                    )
                     avatar_mp4 = workdir / f"avatar_{i + 1:03d}.mp4"
                     slide_presenter = generate_talking_avatar_did(active_presenter, audio, did_api_key, avatar_mp4)
                 else:
@@ -725,7 +843,19 @@ st.set_page_config(page_title="PPT → Vidéo Synthesia Studio", page_icon="🎬
 st.title("🎬 Studio E-Learning — Rendu type Synthesia")
 
 with st.sidebar:
-    st.header("1. Voix & Sous-titres")
+    st.header("1. Rédaction IA des scripts (Vision)")
+    gemini_api_key = st.text_input(
+        "Clé API Google Gemini (gratuit sur aistudio.google.com)",
+        type="password",
+        help="Permet d'analyser visuellement les schémas et photos de tes slides pour rédiger un vrai cours oral fluide.",
+    )
+    training_context = st.text_input(
+        "Thème / public de la formation",
+        placeholder="Ex: Accueil sécurité chantier - règles EPI et consignation",
+    )
+
+    st.divider()
+    st.header("2. Voix & Habillage")
     voice_label = st.selectbox("Voix off", list(VOICES.keys()))
     speed = st.slider("Vitesse de la voix (%)", -30, 30, 0, step=5)
     pause = st.slider("Pause fin de diapo (s)", 0.0, 3.0, 0.8, step=0.1)
@@ -734,25 +864,37 @@ with st.sidebar:
     show_progress_bar = st.checkbox("Barre de progression en bas", value=True)
 
     st.divider()
-    st.header("2. Musique de fond (Auto-Ducking)")
-    music_file = st.file_uploader("Musique corporate (MP3 / WAV)", type=["mp3", "wav", "m4a"])
-    music_vol = st.slider("Volume musique (hors parole)", 0.05, 0.50, 0.18, step=0.02)
+    st.header("3. Banque de Musique Libre de Droits")
+    selected_music = st.selectbox("Ambiance musicale intégrée", list(ROYALTY_FREE_MUSIC_BANK.keys()), index=1)
+    custom_music_file = st.file_uploader("Ou importe ton propre MP3", type=["mp3", "wav", "m4a"])
+    music_vol = st.slider("Volume musique (auto-ducking actif)", 0.05, 0.50, 0.20, step=0.02)
 
     st.divider()
-    st.header("3. Présentatrice")
+    st.header("4. Présentatrice Parlante")
     presenter_file = st.file_uploader(
-        "Photo portrait ou vidéo animée",
+        "Photo portrait (JPG/PNG) ou vidéo déjà animée",
         type=["png", "jpg", "jpeg", "webp", "mp4", "mov", "webm"],
     )
+    avatar_engine = st.selectbox(
+        "Mode d'animation de la photo",
+        [
+            "Animation parlante gratuite (HuggingFace SadTalker)",
+            "Animation parlante Pro (API D-ID)",
+            "Image fixe détourée uniquement",
+        ],
+    )
+    did_api_key = ""
+    if avatar_engine == "Animation parlante Pro (API D-ID)":
+        did_api_key = st.text_input("Clé API D-ID", type="password")
+
     presenter_style = st.selectbox(
-        "Intégration visuelle",
-        ["Buste détouré (façon Synthesia)", "Médaillon circulaire"],
+        "Intégration à l'écran",
+        ["Médaillon circulaire", "Buste détouré (façon Synthesia)"],
     )
     presenter_pos = st.selectbox("Position", ["Bas droite", "Bas gauche"])
-    did_api_key = st.text_input("Clé API D-ID (pour synchronisation labiale)", type="password")
 
     st.divider()
-    st.header("4. Réglages par défaut")
+    st.header("5. Réglages par défaut")
     default_effect_label = st.selectbox("Caméra par défaut", list(CAMERA_EFFECTS.keys()), index=0)
     default_trans_label = st.selectbox("Transition par défaut", list(TRANSITIONS.keys()), index=0)
     default_trans_dur = st.slider("Durée transition (s)", 0.2, 2.0, 0.6, step=0.1)
@@ -762,21 +904,47 @@ uploaded = st.file_uploader("Charge ton PowerPoint (.pptx) ou ton PDF", type=["p
 if uploaded:
     file_id = hashlib.md5(uploaded.getvalue()).hexdigest()
     if st.session_state.get("file_id") != file_id:
-        for k in ("file_id", "workdir", "images", "video"):
+        for k in ("file_id", "workdir", "images", "video", "page_texts", "notes"):
             st.session_state.pop(k, None)
         with st.spinner("Extraction des diapositives en haute définition…"):
             try:
-                workdir, images, scripts = prepare_document(uploaded)
+                workdir, images, scripts, page_texts, notes = prepare_document(uploaded)
             except Exception as e:
                 st.error(str(e))
                 st.stop()
-        st.session_state.update(file_id=file_id, workdir=workdir, images=images)
+        st.session_state.update(
+            file_id=file_id, workdir=workdir, images=images, page_texts=page_texts, notes=notes
+        )
         for i, s in enumerate(scripts):
             st.session_state[f"script_{file_id}_{i}"] = s
             st.session_state[f"actions_{file_id}_{i}"] = []
 
     images = st.session_state["images"]
     workdir = st.session_state["workdir"]
+
+    # Barre d'action globale : Génération automatique des scripts pédagogiques par analyse visuelle
+    col_ai_btn, col_ai_info = st.columns([1.4, 2.6])
+    if col_ai_btn.button("✨ Rédiger tous les scripts voix off par analyse visuelle (IA)", type="secondary", use_container_width=True):
+        if not gemini_api_key.strip():
+            st.warning("Renseigne d'abord ta clé API Google Gemini dans le menu de gauche (étape 1).")
+        else:
+            with st.spinner("Analyse visuelle des schémas/images et rédaction pédagogique de chaque diapo…"):
+                try:
+                    smart_scripts = generate_pedagogical_scripts_with_vision(
+                        images,
+                        st.session_state["page_texts"],
+                        st.session_state["notes"],
+                        gemini_api_key,
+                        training_context,
+                    )
+                    for i, sc in enumerate(smart_scripts):
+                        st.session_state[f"script_{file_id}_{i}"] = sc
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Erreur lors de l'analyse visuelle : {e}")
+    col_ai_info.caption(
+        "L'IA observe les schémas, photos et tableaux de chaque diapo pour rédiger un vrai discours de formateur fluide (sans lire les puces mot à mot)."
+    )
 
     slide_configs = []
     CANVAS_W, CANVAS_H = 560, 315
@@ -814,7 +982,7 @@ if uploaded:
                 script_txt = st.text_area(
                     f"🎙️ Texte voix off — Diapo {i + 1}",
                     key=f"script_{file_id}_{i}",
-                    height=105,
+                    height=120,
                 )
 
                 st.markdown("**🎯 Mises en avant synchronisées sur le texte**")
@@ -944,17 +1112,15 @@ if uploaded:
             presenter_path = workdir / f"presenter_{presenter_file.name}"
             presenter_path.write_bytes(presenter_file.getvalue())
 
-        music_path = None
-        if music_file is not None:
-            music_path = workdir / f"bg_{music_file.name}"
-            music_path.write_bytes(music_file.getvalue())
+        music_path = get_music_file(selected_music, custom_music_file, workdir)
 
         progress = st.progress(0.0, text="Initialisation…")
         try:
             final = generate_video(
                 workdir, images, slide_configs, VOICES[voice_label], speed, pause,
                 silent_duration, presenter_path, presenter_style, presenter_pos,
-                did_api_key, music_path, music_vol, show_subtitles, show_progress_bar, progress,
+                avatar_engine, did_api_key, music_path, music_vol, show_subtitles,
+                show_progress_bar, progress,
             )
             st.session_state["video"] = final.read_bytes()
         except Exception as e:
