@@ -342,7 +342,6 @@ def build_natural_sentences_fallback(structured_lines: list[list[str]], notes: l
             scripts.append(intro)
             continue
 
-        # Articulation grammaticale des points clés en phrases complètes
         formatted_pts = []
         connectors = [
             "Tout d'abord, il est important de noter que",
@@ -354,7 +353,6 @@ def build_natural_sentences_fallback(structured_lines: list[list[str]], notes: l
         for idx, pt in enumerate(points):
             pt_lower = pt[0].lower() + pt[1:] if len(pt) > 1 else pt.lower()
             conn = connectors[min(idx, len(connectors) - 1)]
-            # Évite les doublons de "que"
             if conn.endswith("que") and pt_lower.startswith(("que ", "qu'")):
                 conn = conn[:-4]
             formatted_pts.append(f"{conn} {pt_lower}.")
@@ -875,4 +873,518 @@ def build_segment(
                 f"format=yuva420p,geq=lum='p(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':"
                 f"a='if(lte((X-135)*(X-135)+(Y-135)*(Y-135),133*133),255,0)'[pip]"
             )
-            filter_chains.append(f"{current_
+            filter_chains.append(f"{current_v}[pip]overlay={xy}:shortest=1[vout]")
+    else:
+        filter_chains.append(f"{current_v}null[vout]")
+
+    filter_chains.append(af_filter)
+    run_ffmpeg([
+        *inputs,
+        "-filter_complex", ";".join(filter_chains),
+        "-map", "[vout]",
+        "-map", "[aout]",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-r", "25",
+        "-c:a", "aac", "-ar", "24000", "-ac", "1",
+        "-t", f"{duration:.3f}",
+        str(out),
+    ])
+    return get_duration(out)
+
+
+def finalize_master_video(
+    segments: list[Path],
+    durations: list[float],
+    slide_configs: list[dict],
+    music_path: Path | None,
+    music_vol: float,
+    show_progress_bar: bool,
+    out_path: Path,
+):
+    temp_concat = out_path.parent / "temp_concat.mp4"
+
+    if len(segments) == 1:
+        shutil.copy(segments[0], temp_concat)
+    else:
+        inputs = []
+        for seg in segments:
+            inputs += ["-i", str(seg)]
+
+        filter_parts = []
+        current_v, current_a = "[0:v]", "[0:a]"
+        cumulative_offset = durations[0]
+
+        for i in range(1, len(segments)):
+            cfg = slide_configs[i]
+            trans_type = cfg["transition"]
+            trans_dur = cfg["trans_dur"] if trans_type != "none" else 0.0
+            trans_dur = min(trans_dur, min(durations[i - 1], durations[i]) * 0.45)
+
+            next_v, next_a = f"[v{i}]", f"[a{i}]"
+            if trans_type == "none" or trans_dur <= 0.05:
+                filter_parts.append(f"{current_v}[{i}:v]concat=n=2:v=1:a=0{next_v}")
+                filter_parts.append(f"{current_a}[{i}:a]concat=n=2:v=0:a=1{next_a}")
+                cumulative_offset += durations[i]
+            else:
+                offset = max(0.0, cumulative_offset - trans_dur)
+                filter_parts.append(
+                    f"{current_v}[{i}:v]xfade=transition={trans_type}:duration={trans_dur:.3f}:offset={offset:.3f}{next_v}"
+                )
+                filter_parts.append(f"{current_a}[{i}:a]acrossfade=d={trans_dur:.3f}{next_a}")
+                cumulative_offset = offset + durations[i]
+            current_v, current_a = next_v, next_a
+
+        run_ffmpeg([
+            *inputs,
+            "-filter_complex", ";".join(filter_parts),
+            "-map", current_v, "-map", current_a,
+            "-c:v", "libx264", "-preset", "fast", "-crf", "19", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-ar", "24000", "-ac", "1",
+            str(temp_concat),
+        ])
+
+    total_dur = max(0.5, get_duration(temp_concat))
+
+    post_inputs = ["-i", str(temp_concat)]
+    v_filter = "[0:v]null[v_final]"
+    if show_progress_bar:
+        v_filter = f"[0:v]drawbox=x=0:y=1072:w='1920*(t/{total_dur:.3f})':h=8:color=#2563EB@0.95:t=fill[v_final]"
+
+    if music_path is not None and music_path.exists():
+        post_inputs += ["-stream_loop", "-1", "-i", str(music_path)]
+        a_filter = (
+            f"[1:a]volume={music_vol:.2f},aformat=sample_rates=24000:channel_layouts=mono[bg_m];"
+            f"[0:a]asplit=2[voice_main][voice_sc];"
+            f"[bg_m][voice_sc]sidechaincompress=threshold=0.02:ratio=6:attack=80:release=600[bg_ducked];"
+            f"[voice_main][bg_ducked]amix=inputs=2:duration=first:dropout_transition=2[a_final]"
+        )
+    else:
+        a_filter = "[0:a]anull[a_final]"
+
+    run_ffmpeg([
+        *post_inputs,
+        "-filter_complex", f"{v_filter};{a_filter}",
+        "-map", "[v_final]", "-map", "[a_final]",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-ar", "44100", "-ac", "2",
+        "-t", f"{total_dur:.3f}",
+        str(out_path),
+    ])
+
+
+def generate_video(
+    workdir: Path,
+    images,
+    slide_configs,
+    voice,
+    speed_pct,
+    pause,
+    silent_duration,
+    presenter_path: Path | None,
+    presenter_style: str,
+    presenter_pos: str,
+    avatar_engine: str,
+    did_api_key: str,
+    music_path: Path | None,
+    music_vol: float,
+    show_subtitles: bool,
+    show_progress_bar: bool,
+    progress,
+):
+    segments, durations = [], []
+    total = len(images)
+
+    active_presenter = presenter_path
+    is_presenter_img = (
+        presenter_path is not None
+        and presenter_path.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
+    )
+
+    if is_presenter_img and presenter_style == "Buste détouré (façon Synthesia)" and avatar_engine == "Image fixe détourée uniquement":
+        progress.progress(0.05, text="Détourage studio de la présentatrice…")
+        cutout_path = workdir / "presenter_cutout.png"
+        active_presenter = prepare_presenter_cutout(presenter_path, cutout_path)
+
+    for i, (img, cfg) in enumerate(zip(images, slide_configs)):
+        progress.progress(0.10 + (i / total) * 0.75, text=f"Production diapo {i + 1}/{total}…")
+        seg = workdir / f"seg_{i + 1:03d}.mp4"
+        text = (cfg["script"] or "").strip()
+
+        audio, word_timings, slide_presenter = None, [], None
+        if text:
+            audio = workdir / f"voice_{i + 1:03d}.mp3"
+            word_timings = synthesize_with_timings(text, voice, speed_pct, audio)
+
+            if active_presenter is not None:
+                if is_presenter_img and avatar_engine == "Animation parlante gratuite (HuggingFace SadTalker)":
+                    progress.progress(
+                        0.10 + (i / total) * 0.75,
+                        text=f"Synchronisation labiale présentatrice — Diapo {i + 1}/{total}…",
+                    )
+                    avatar_mp4 = workdir / f"avatar_{i + 1:03d}.mp4"
+                    slide_presenter = generate_talking_avatar_free_hf(active_presenter, audio, avatar_mp4)
+                elif is_presenter_img and avatar_engine == "Animation parlante Pro (API D-ID)" and did_api_key.strip():
+                    progress.progress(
+                        0.10 + (i / total) * 0.75,
+                        text=f"Synchronisation labiale D-ID — Diapo {i + 1}/{total}…",
+                    )
+                    avatar_mp4 = workdir / f"avatar_{i + 1:03d}.mp4"
+                    slide_presenter = generate_talking_avatar_did(active_presenter, audio, did_api_key, avatar_mp4)
+                else:
+                    slide_presenter = active_presenter
+
+        dur = build_segment(
+            workdir, i + 1, img, audio, word_timings, pause, silent_duration,
+            cfg["effect"], cfg["actions"], slide_presenter, presenter_style, presenter_pos,
+            show_subtitles, seg,
+        )
+        segments.append(seg)
+        durations.append(dur)
+
+    progress.progress(0.90, text="Mixage musique, barre de progression et montage final…")
+    final = workdir / "formation_synthesia.mp4"
+    finalize_master_video(
+        segments, durations, slide_configs, music_path, music_vol, show_progress_bar, final
+    )
+    progress.progress(1.0, text="Terminé !")
+    return final
+
+
+def extract_phrase_suggestions(script_text: str) -> list[str]:
+    if not script_text.strip():
+        return []
+    chunks = [c.strip() for c in re.split(r"[.!?;:\n]+|,\s+", script_text) if c.strip()]
+    suggestions = ["Dès le début de la diapo"]
+    for c in chunks:
+        snippet = " ".join(c.split()[:5])
+        if snippet not in suggestions:
+            suggestions.append(snippet)
+    return suggestions
+
+
+# --------------------------------------------------------------------------
+# 6. Interface Streamlit
+# --------------------------------------------------------------------------
+st.set_page_config(page_title="PPT → Vidéo Synthesia Studio", page_icon="🎬", layout="wide")
+st.title("🎬 Studio E-Learning — Rendu type Synthesia")
+
+secret_gemini_key = ""
+try:
+    secret_gemini_key = st.secrets.get("GEMINI_API_KEY", "")
+except Exception:
+    secret_gemini_key = os.environ.get("GEMINI_API_KEY", "")
+
+with st.sidebar:
+    st.header("1. Rédaction IA des scripts (Vision)")
+    gemini_api_key = st.text_input(
+        "Clé API Google Gemini (gratuit sur aistudio.google.com)",
+        value=secret_gemini_key,
+        type="password",
+        help="Permet d'analyser visuellement les images et schémas de tes slides pour rédiger un vrai cours oral fluide.",
+    )
+    training_context = st.text_input(
+        "Thème / public de la formation",
+        placeholder="Ex: Accueil sécurité chantier - règles EPI et consignation",
+    )
+
+    st.divider()
+    st.header("2. Voix & Habillage")
+    voice_label = st.selectbox("Voix off", list(VOICES.keys()))
+    speed = st.slider("Vitesse de la voix (%)", -30, 30, 0, step=5)
+    pause = st.slider("Pause fin de diapo (s)", 0.0, 3.0, 0.8, step=0.1)
+    silent_duration = st.slider("Durée diapo muette (s)", 1.0, 10.0, 3.0, step=0.5)
+    show_subtitles = st.checkbox("Sous-titres dynamiques (mot à mot)", value=True)
+    show_progress_bar = st.checkbox("Barre de progression en bas", value=True)
+
+    st.divider()
+    st.header("3. Banque de Musique Libre de Droits")
+    selected_music = st.selectbox("Ambiance musicale intégrée", list(ROYALTY_FREE_MUSIC_BANK.keys()), index=1)
+    custom_music_file = st.file_uploader("Ou importe ton propre MP3", type=["mp3", "wav", "m4a"])
+    music_vol = st.slider("Volume musique (auto-ducking actif)", 0.05, 0.50, 0.20, step=0.02)
+
+    st.divider()
+    st.header("4. Présentatrice Parlante")
+    presenter_file = st.file_uploader(
+        "Photo portrait (JPG/PNG) ou vidéo déjà animée",
+        type=["png", "jpg", "jpeg", "webp", "mp4", "mov", "webm"],
+    )
+    avatar_engine = st.selectbox(
+        "Mode d'animation de la photo",
+        [
+            "Animation parlante gratuite (HuggingFace SadTalker)",
+            "Animation parlante Pro (API D-ID)",
+            "Image fixe détourée uniquement",
+        ],
+    )
+    did_api_key = ""
+    if avatar_engine == "Animation parlante Pro (API D-ID)":
+        did_api_key = st.text_input("Clé API D-ID", type="password")
+
+    st.divider()
+    st.header("5. Réglages par défaut")
+    default_effect_label = st.selectbox("Caméra par défaut", list(CAMERA_EFFECTS.keys()), index=0)
+    default_trans_label = st.selectbox("Transition par défaut", list(TRANSITIONS.keys()), index=0)
+    default_trans_dur = st.slider("Durée transition (s)", 0.2, 2.0, 0.6, step=0.1)
+
+uploaded = st.file_uploader("Charge ton PowerPoint (.pptx) ou ton PDF", type=["pptx", "pptm", "pdf"])
+
+if uploaded:
+    file_id = hashlib.md5(uploaded.getvalue()).hexdigest()
+    if st.session_state.get("file_id") != file_id:
+        for k in ("file_id", "workdir", "images", "video", "structured_lines", "notes", "engine_used", "ai_analyzed"):
+            st.session_state.pop(k, None)
+        with st.spinner("Extraction des diapositives…"):
+            try:
+                workdir, images, fallback_scripts, structured_lines, notes, engine_used = prepare_document(uploaded)
+            except Exception as e:
+                st.error(str(e))
+                st.stop()
+
+        initial_scripts = fallback_scripts
+        ai_done = False
+
+        if gemini_api_key.strip():
+            with st.spinner("Analyse visuelle des images/schémas et rédaction pédagogique automatique…"):
+                try:
+                    initial_scripts = generate_pedagogical_scripts_with_vision(
+                        images, structured_lines, notes, gemini_api_key, training_context
+                    )
+                    ai_done = True
+                except Exception as e:
+                    st.warning(f"Rédaction IA indisponible ({e}) — phrases structurées générées localement.")
+
+        st.session_state.update(
+            file_id=file_id, workdir=workdir, images=images,
+            structured_lines=structured_lines, notes=notes,
+            engine_used=engine_used, ai_analyzed=ai_done,
+        )
+        for i, s in enumerate(initial_scripts):
+            st.session_state[f"script_{file_id}_{i}"] = s
+            st.session_state[f"actions_{file_id}_{i}"] = []
+
+    images = st.session_state["images"]
+    workdir = st.session_state["workdir"]
+
+    if st.session_state.get("ai_analyzed"):
+        st.success(
+            f"✅ **{len(images)} diapositives** extraites ({st.session_state.get('engine_used')}) — "
+            "Scripts voix off rédigés automatiquement par **analyse visuelle des images et schémas**."
+        )
+    else:
+        st.info(
+            f"ℹ️ **{len(images)} diapositives** extraites ({st.session_state.get('engine_used')}). "
+            "Renseigne ta clé API Gemini à gauche puis clique sur le bouton ci-dessous pour que l'IA analyse aussi les **images et schémas** de tes slides."
+        )
+
+    col_ai_btn, col_ai_info = st.columns([1.6, 2.4])
+    if col_ai_btn.button("✨ Régénérer les scripts par analyse visuelle des images (IA)", type="secondary", use_container_width=True):
+        if not gemini_api_key.strip():
+            st.warning("Renseigne d'abord ta clé API Google Gemini dans le menu de gauche (étape 1).")
+        else:
+            with st.spinner("Analyse visuelle des schémas/images et rédaction pédagogique de chaque diapo…"):
+                try:
+                    smart_scripts = generate_pedagogical_scripts_with_vision(
+                        images,
+                        st.session_state["structured_lines"],
+                        st.session_state["notes"],
+                        gemini_api_key,
+                        training_context,
+                    )
+                    for i, sc in enumerate(smart_scripts):
+                        st.session_state[f"script_{file_id}_{i}"] = sc
+                    st.session_state["ai_analyzed"] = True
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Erreur lors de l'analyse visuelle : {e}")
+    col_ai_info.caption(
+        "Observe chaque image de diapositive pour décrire les schémas, photos et tableaux avec un ton de formateur naturel."
+    )
+
+    slide_configs = []
+    CANVAS_W, CANVAS_H = 560, 315
+
+    for i, img in enumerate(images):
+        actions_key = f"actions_{file_id}_{i}"
+        if actions_key not in st.session_state:
+            st.session_state[actions_key] = []
+        actions_list = st.session_state[actions_key]
+
+        with st.container(border=True):
+            c_img, c_ctrl = st.columns([1.25, 1.75])
+
+            with c_ctrl:
+                e_col1, e_col2, e_col3 = st.columns([2, 2, 1])
+                eff_key = f"eff_{file_id}_{i}"
+                if eff_key not in st.session_state:
+                    st.session_state[eff_key] = default_effect_label
+                chosen_eff = e_col1.selectbox("🎥 Mouvement caméra", list(CAMERA_EFFECTS.keys()), key=eff_key)
+
+                if i > 0:
+                    tr_key = f"tr_{file_id}_{i}"
+                    trd_key = f"trd_{file_id}_{i}"
+                    if tr_key not in st.session_state:
+                        st.session_state[tr_key] = default_trans_label
+                    if trd_key not in st.session_state:
+                        st.session_state[trd_key] = default_trans_dur
+
+                    chosen_tr = e_col2.selectbox(f"✨ Transition ({i} → {i + 1})", list(TRANSITIONS.keys()), key=tr_key)
+                    chosen_trd = e_col3.number_input("Durée (s)", 0.2, 2.5, step=0.1, key=trd_key)
+                else:
+                    e_col2.caption("Première diapositive")
+                    chosen_tr, chosen_trd = "Aucune (cut net)", 0.0
+
+                script_txt = st.text_area(
+                    f"🎙️ Texte voix off — Diapo {i + 1}",
+                    key=f"script_{file_id}_{i}",
+                    height=120,
+                )
+
+                st.markdown("**🎯 Mises en avant synchronisées sur le texte**")
+                suggestions = extract_phrase_suggestions(script_txt)
+
+                if st.button("➕ Ajouter une mise en avant", key=f"add_act_{file_id}_{i}"):
+                    default_trig = (
+                        suggestions[min(len(actions_list) + 1, len(suggestions) - 1)] if suggestions else ""
+                    )
+                    actions_list.append({
+                        "style": "spotlight_soft",
+                        "color": "Bleu Corporate (#2563EB)",
+                        "trigger_phrase": default_trig,
+                        "duration_mode": "until_next",
+                        "x": 20.0, "y": 30.0, "w": 60.0, "h": 20.0,
+                    })
+                    st.session_state[f"active_step_{file_id}_{i}"] = len(actions_list) - 1
+                    st.rerun()
+
+                updated_actions = []
+                for idx, act in enumerate(actions_list):
+                    title_preview = act.get("trigger_phrase") or "Début de diapo"
+                    with st.expander(f"Étape {idx + 1} — Quand la voix dit : « {title_preview} »", expanded=True):
+                        t_col1, t_col2 = st.columns([1.4, 1.6])
+                        pick_options = ["✍️ Saisir un mot / passage exact..."] + suggestions
+                        picked = t_col1.selectbox(
+                            "Segment déclencheur",
+                            pick_options,
+                            index=pick_options.index(act["trigger_phrase"]) if act.get("trigger_phrase") in pick_options else 0,
+                            key=f"pick_{file_id}_{i}_{idx}",
+                        )
+                        custom_val = (
+                            "" if picked == "Dès le début de la diapo"
+                            else (picked if picked != "✍️ Saisir un mot / passage exact..." else act.get("trigger_phrase", ""))
+                        )
+                        trigger_phrase = t_col2.text_input(
+                            "Mot ou groupe de mots exact",
+                            value=custom_val,
+                            placeholder="Ex: équipement de protection",
+                            key=f"trig_{file_id}_{i}_{idx}",
+                        )
+
+                        r2_c1, r2_c2, r2_c3, r2_c4 = st.columns([2, 1.4, 1.8, 0.4])
+                        style_labels = list(PRO_CALLOUT_STYLES.keys())
+                        cur_style_idx = list(PRO_CALLOUT_STYLES.values()).index(act["style"])
+                        chosen_st = r2_c1.selectbox("Effet", style_labels, index=cur_style_idx, key=f"st_{file_id}_{i}_{idx}")
+
+                        chosen_col = r2_c2.selectbox(
+                            "Couleur", list(ACCENT_COLORS.keys()),
+                            index=list(ACCENT_COLORS.keys()).index(act["color"]),
+                            key=f"col_{file_id}_{i}_{idx}",
+                        )
+
+                        dur_labels = list(DURATION_MODES.keys())
+                        cur_dur_idx = list(DURATION_MODES.values()).index(act.get("duration_mode", "until_next"))
+                        chosen_dur_mode = r2_c3.selectbox("Maintien", dur_labels, index=cur_dur_idx, key=f"dm_{file_id}_{i}_{idx}")
+
+                        if r2_c4.button("🗑️", key=f"del_{file_id}_{i}_{idx}", help="Supprimer"):
+                            actions_list.pop(idx)
+                            st.rerun()
+
+                        updated_actions.append({
+                            **act,
+                            "style": PRO_CALLOUT_STYLES[chosen_st],
+                            "color": chosen_col,
+                            "trigger_phrase": trigger_phrase,
+                            "duration_mode": DURATION_MODES[chosen_dur_mode],
+                        })
+
+                st.session_state[actions_key] = updated_actions
+
+            with c_img:
+                st.markdown(f"**Diapo {i + 1}**")
+                if updated_actions:
+                    step_labels = [f"Étape {k + 1}" for k in range(len(updated_actions))]
+                    active_idx = st.radio(
+                        "Sélectionne l'étape à entourer sur l'image :",
+                        options=list(range(len(updated_actions))),
+                        format_func=lambda k: step_labels[k],
+                        horizontal=True,
+                        key=f"active_step_{file_id}_{i}",
+                    )
+                    st.caption("✏️ Entoure l'élément à la souris sur la diapo.")
+
+                    bg_pil = build_canvas_background(img, updated_actions, None, CANVAS_W, CANVAS_H)
+                    canvas_res = st_canvas(
+                        fill_color="rgba(37, 99, 235, 0.2)",
+                        stroke_width=4,
+                        stroke_color="#2563EB",
+                        background_image=bg_pil,
+                        update_streamlit=True,
+                        height=CANVAS_H,
+                        width=CANVAS_W,
+                        drawing_mode="freedraw",
+                        key=f"canvas_{file_id}_{i}_{active_idx}_{len(updated_actions)}",
+                    )
+
+                    if canvas_res.json_data is not None:
+                        objs = canvas_res.json_data.get("objects", [])
+                        if objs:
+                            last_obj = objs[-1]
+                            raw_x = float(last_obj.get("left", 0))
+                            raw_y = float(last_obj.get("top", 0))
+                            raw_w = float(last_obj.get("width", 40)) * float(last_obj.get("scaleX", 1.0))
+                            raw_h = float(last_obj.get("height", 25)) * float(last_obj.get("scaleY", 1.0))
+
+                            updated_actions[active_idx]["x"] = max(0.0, min(98.0, (raw_x / CANVAS_W) * 100.0))
+                            updated_actions[active_idx]["y"] = max(0.0, min(98.0, (raw_y / CANVAS_H) * 100.0))
+                            updated_actions[active_idx]["w"] = max(2.0, min(100.0, (raw_w / CANVAS_W) * 100.0))
+                            updated_actions[active_idx]["h"] = max(2.0, min(100.0, (raw_h / CANVAS_H) * 100.0))
+                            st.session_state[actions_key] = updated_actions
+                else:
+                    st.image(str(img), use_container_width=True)
+                    st.caption("Clique sur « ➕ Ajouter une mise en avant » à droite pour entourer un élément.")
+
+            slide_configs.append({
+                "script": script_txt,
+                "effect": CAMERA_EFFECTS[chosen_eff],
+                "transition": TRANSITIONS[chosen_tr],
+                "trans_dur": chosen_trd,
+                "actions": updated_actions,
+            })
+
+    if st.button("🎬 Générer la vidéo finale (Studio)", type="primary", use_container_width=True):
+        presenter_path = None
+        if presenter_file is not None:
+            presenter_path = workdir / f"presenter_{presenter_file.name}"
+            presenter_path.write_bytes(presenter_file.getvalue())
+
+        music_path = get_music_file(selected_music, custom_music_file, workdir)
+
+        progress = st.progress(0.0, text="Initialisation…")
+        try:
+            final = generate_video(
+                workdir, images, slide_configs, VOICES[voice_label], speed, pause,
+                silent_duration, presenter_path, presenter_style, presenter_pos,
+                avatar_engine, did_api_key, music_path, music_vol, show_subtitles,
+                show_progress_bar, progress,
+            )
+            st.session_state["video"] = final.read_bytes()
+        except Exception as e:
+            st.error(f"Échec de la génération : {e}")
+
+    if st.session_state.get("video"):
+        st.success("Vidéo générée avec succès !")
+        st.video(st.session_state["video"])
+        st.download_button(
+            "⬇️ Télécharger la vidéo (MP4 HD)",
+            st.session_state["video"],
+            file_name=Path(uploaded.name).stem + "_synthesia.mp4",
+            mime="video/mp4",
+        )
