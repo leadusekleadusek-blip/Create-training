@@ -8,3 +8,5 @@ requests
 streamlit-drawable-canvas
 rembg
 onnxruntime
+google-genai
+gradio_client
