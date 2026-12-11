@@ -5,8 +5,9 @@ edge-tts
 imageio-ffmpeg
 pillow
 requests
-streamlit-drawable-canvas
-rembg
-onnxruntime
+gtts
 google-genai
 gradio_client
+rembg
+onnxruntime
+streamlit-drawable-canvas
