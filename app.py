@@ -1,10 +1,10 @@
 """
-PPT2Video Synthesia Edition - Studio E-Learning Automatisé.
-- Scénarisation globale de tout le module par IA Vision (transitions naturelles, accroches variées, analyse des visuels)
-- Moteur local intelligent en secours (variation syntaxique selon le sens des phrases, zéro répétition)
-- Double moteur d'extraction PPTX : LibreOffice HD ou Moteur Python natif
-- Présentatrice parlante (SadTalker gratuit ou D-ID) + détourage studio
-- Banque intégrée de musiques libres de droits avec Auto-Ducking
+PPT2Video Synthesia Edition - Studio E-Learning Automatisé (version corrigée).
+- Scénarisation globale de tout le module par IA Vision (Gemini) + moteur local de secours
+- Double moteur d'extraction PPTX : LibreOffice HD ou moteur Python natif
+- Présentatrice : photo fixe, buste détouré, animation SadTalker (gratuit) ou D-ID (échec = photo fixe)
+- Voix robuste (nouvelles tentatives + voix de secours) et sous-titres toujours synchronisés
+- Musique libre de droits avec auto-ducking, barre de progression
 """
 
 import asyncio
@@ -25,15 +25,13 @@ import fitz  # PyMuPDF
 import imageio_ffmpeg
 import requests
 import streamlit as st
-from google import genai
-from gradio_client import Client, handle_file
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
-from rembg import remove as remove_bg
 from streamlit_drawable_canvas import st_canvas
 
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+FALLBACK_VOICE_SLIDES = []  # diapos pour lesquelles la voix de secours a servi
 
 VOICES = {
     "Denise (femme, France - chaleureuse)": "fr-FR-DeniseNeural",
@@ -91,6 +89,14 @@ DURATION_MODES = {
     "Pendant 3 secondes": "fixed_3",
     "Pendant 5 secondes": "fixed_5",
 }
+
+PRESENTER_STYLES = ["Médaillon rond", "Buste détouré (façon Synthesia)"]
+AVATAR_ENGINES = [
+    "Photo fixe (rapide, recommandé)",
+    "Image fixe détourée uniquement",
+    "Animation parlante gratuite (HuggingFace SadTalker)",
+    "Animation parlante Pro (API D-ID)",
+]
 
 
 # --------------------------------------------------------------------------
@@ -320,11 +326,9 @@ def _humanize_bullet_grammatically(bullet: str, is_first: bool, is_last: bool) -
     if not b:
         return ""
 
-    # Déjà une phrase complète avec sujet + verbe conjugué ou ponctuation forte
     if any(b.lower().startswith(p) for p in ("il ", "elle ", "nous ", "vous ", "on ", "chaque ", "tout ", "toute ", "les ", "le ", "la ", "l'", "un ", "une ", "des ", "en ", "pour ", "avant ", "après ", "lorsque ", "si ")):
         return b[0].upper() + b[1:] + "."
 
-    # Détection d'un verbe à l'infinitif en tête (ex: "Vérifier l'état du harnais", "Porter les EPI")
     first_word = b.split()[0].lower()
     if re.search(r"(er|ir|re|oir)$", first_word) and first_word not in ("danger", "atelier", "chantier", "dossier", "fichier", "papier", "casier", "escalier", "palier", "métier"):
         inf_lower = b[0].lower() + b[1:]
@@ -334,14 +338,12 @@ def _humanize_bullet_grammatically(bullet: str, is_first: bool, is_last: bool) -
             return f"Veillez également à {inf_lower}."
         return f"Il est indispensable de {inf_lower}."
 
-    # Structure "Clé : valeur" (ex: "Durée : 2 heures", "Objectif : zéro accident")
     if ":" in b:
         left_p, right_p = [x.strip() for x in b.split(":", 1)]
         if left_p and right_p:
             r_low = right_p[0].lower() + right_p[1:] if len(right_p) > 1 else right_p.lower()
             return f"Concernant {left_p.lower()}, retenez que cela correspond à {r_low}."
 
-    # Groupe nominal simple -> intégration fluide sans lourdeur
     b_low = b[0].lower() + b[1:] if len(b) > 1 else b.lower()
     if is_first:
         return f"Le premier point clé porte sur {b_low}."
@@ -435,15 +437,20 @@ def generate_pedagogical_scripts_with_vision(
     notes: list[str] | None,
     gemini_api_key: str,
     training_context: str,
+    gemini_model: str = "gemini-flash-latest",
 ) -> list[str]:
     """Envoie TOUTES les diapositives ensemble à Gemini Vision pour rédiger un scénario cohérent, varié et percutant."""
+    from google import genai  # import tardif : l'appli démarre même si le paquet est absent
+    from google.genai import types as genai_types
+
     client = genai.Client(api_key=gemini_api_key.strip())
     total = len(images)
 
     contents = []
     slide_meta = []
     for i, img_path in enumerate(images):
-        pil_img = Image.open(img_path)
+        pil_img = Image.open(img_path).convert("RGB")
+        pil_img.thumbnail((1024, 1024))  # images allégées : plus rapide et dans les quotas gratuits
         contents.append(f"--- DIAPOSITIVE {i + 1} sur {total} ---")
         contents.append(pil_img)
         note_hint = notes[i] if (notes and i < len(notes) and notes[i]) else ""
@@ -465,20 +472,22 @@ EXIGENCES DE QUALITÉ ABSOLUES :
 2. **EXPLOITATION VISUELLE APPROFONDIE** : Regarde chaque image, schéma, photo, pictogramme, icône, couleur ou tableau. Commente explicitement ce que l'apprenant voit à l'écran (ex: "Regardez la zone encadrée sur ce schéma...", "Comme l'illustre cette photo terrain...", "Ce comparatif met en évidence..."). Ne te limite jamais au texte écrit.
 3. **FRANÇAIS NATUREL, PROFESSIONNEL ET ORAL** : Rédige des phrases complètes, élégantes, rythmées, sans jargon robotique, sans lire les puces mot à mot. Adresse-toi directement à l'apprenant ("vous").
 4. **PRÊT POUR LA SYNTHÈSE VOCALE** : Aucun symbole markdown (*, #, -), aucune didascalie entre parenthèses, pas de "Diapositive 1". Uniquement les mots prononcés.
-5. **FORMAT DE SORTIE STRICT** : Réponds uniquement avec un objet JSON valide de la forme :
+5. **FIDÉLITÉ** : N'invente aucune règle, aucun chiffre et aucune consigne de sécurité absents des diapositives.
+6. **FORMAT DE SORTIE STRICT** : Réponds uniquement avec un objet JSON valide de la forme :
 {{"scripts": ["texte diapo 1", "texte diapo 2", ...]}} avec exactement {total} éléments."""
 
     contents.append(master_prompt)
 
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model=gemini_model or "gemini-flash-latest",
         contents=contents,
+        config=genai_types.GenerateContentConfig(response_mime_type="application/json"),
     )
     raw_out = (response.text or "").strip()
     raw_out = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_out, flags=re.MULTILINE).strip()
 
     parsed = json.loads(raw_out)
-    scripts_list = parsed.get("scripts", [])
+    scripts_list = parsed.get("scripts", []) if isinstance(parsed, dict) else parsed
 
     final_scripts = []
     fallback = build_natural_sentences_fallback(structured_lines, notes)
@@ -512,16 +521,18 @@ def get_music_file(selected_track: str, uploaded_music, workdir: Path) -> Path |
 
 
 # --------------------------------------------------------------------------
-# 3. Moteur Graphique & Animation Réelle de la Présentatrice
+# 3. Moteur Graphique & Animation de la Présentatrice
 # --------------------------------------------------------------------------
 def prepare_presenter_cutout(image_path: Path, out_png: Path) -> Path:
-    raw_bytes = image_path.read_bytes()
-    cutout_bytes = remove_bg(raw_bytes)
-    out_png.write_bytes(cutout_bytes)
+    from rembg import remove as remove_bg  # import tardif (modèle téléchargé au premier usage)
+
+    out_png.write_bytes(remove_bg(image_path.read_bytes()))
     return out_png
 
 
 def generate_talking_avatar_free_hf(image_path: Path, audio_path: Path, out_mp4: Path) -> Path:
+    from gradio_client import Client, handle_file  # import tardif
+
     spaces = ["vinthony/SadTalker", "fffiloni/SadTalker"]
     last_err = None
     for space_id in spaces:
@@ -546,7 +557,7 @@ def generate_talking_avatar_free_hf(image_path: Path, audio_path: Path, out_mp4:
         except Exception as e:
             last_err = e
             continue
-    raise RuntimeError(f"Serveurs gratuits d'animation faciale saturés ({last_err}). Utilise une clé D-ID ou réessaie dans 1 min.")
+    raise RuntimeError(f"Serveurs gratuits d'animation faciale saturés ({last_err}).")
 
 
 def generate_talking_avatar_did(image_path: Path, audio_path: Path, api_key: str, out_mp4: Path) -> Path:
@@ -565,7 +576,7 @@ def generate_talking_avatar_did(image_path: Path, audio_path: Path, api_key: str
     res_talk.raise_for_status()
     talk_id = res_talk.json()["id"]
 
-    while True:
+    for _ in range(150):  # 5 minutes maximum
         status_res = requests.get(f"https://api.d-id.com/talks/{talk_id}", headers=headers, timeout=30).json()
         if status_res.get("status") == "done":
             out_mp4.write_bytes(requests.get(status_res["result_url"], timeout=60).content)
@@ -573,6 +584,7 @@ def generate_talking_avatar_did(image_path: Path, audio_path: Path, api_key: str
         elif status_res.get("status") == "error":
             raise RuntimeError(f"Erreur D-ID : {status_res}")
         time.sleep(2)
+    raise RuntimeError("D-ID : délai dépassé.")
 
 
 def prepare_base_1080p(slide_path: Path) -> Image.Image:
@@ -667,28 +679,105 @@ def build_canvas_background(slide_path: Path, actions: list[dict], active_idx: i
 
 
 # --------------------------------------------------------------------------
-# 4. Synthèse Vocale + Sous-Titres Dynamiques (.ASS)
+# 4. Synthèse vocale robuste + minutage des mots + sous-titres dynamiques (.ASS)
 # --------------------------------------------------------------------------
-async def _tts_with_timings(text: str, voice: str, rate: str, out_path: Path) -> list[dict]:
-    communicate = edge_tts.Communicate(text, voice, rate=rate)
-    word_timings = []
-    with open(out_path, "wb") as audio_file:
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                audio_file.write(chunk["data"])
-            elif chunk["type"] == "WordBoundary":
-                start_sec = chunk["offset"] / 10_000_000.0
-                dur_sec = chunk["duration"] / 10_000_000.0
-                word_timings.append({
-                    "word": chunk["text"],
-                    "start": start_sec,
-                    "end": start_sec + dur_sec,
-                })
-    return word_timings
+def _split_sentences(text: str) -> list[str]:
+    return [p.strip() for p in re.split(r"(?<=[.!?…;])\s+|\n+", text.strip()) if p.strip()]
 
 
-def synthesize_with_timings(text: str, voice: str, speed_pct: int, out_path: Path) -> list[dict]:
-    return asyncio.run(_tts_with_timings(text, voice, f"{speed_pct:+d}%", out_path))
+def _chunk_text(text: str, limit: int = 400) -> list[str]:
+    """Morceaux courts : le service de voix coupe la connexion sur les longs textes."""
+    chunks, cur = [], ""
+    for s in _split_sentences(text):
+        if cur and len(cur) + len(s) + 1 > limit:
+            chunks.append(cur)
+            cur = s
+        else:
+            cur = f"{cur} {s}".strip()
+    if cur:
+        chunks.append(cur)
+    return chunks or [text]
+
+
+async def _tts_once(text: str, voice: str, rate: str, out_path: Path, boundary):
+    try:
+        comm = edge_tts.Communicate(text, voice, rate=rate, **({"boundary": boundary} if boundary else {}))
+    except TypeError:
+        comm = edge_tts.Communicate(text, voice, rate=rate)
+    events, got_audio = [], False
+    with open(out_path, "wb") as f:
+        async for ch in comm.stream():
+            if ch["type"] == "audio":
+                got_audio = True
+                f.write(ch["data"])
+            elif ch["type"] == "WordBoundary":
+                events.append((ch["offset"] / 1e7, ch.get("duration", 0) / 1e7, ch.get("text", ""), "W"))
+            elif ch["type"] == "SentenceBoundary":
+                events.append((ch["offset"] / 1e7, ch.get("duration", 0) / 1e7, ch.get("text", ""), "S"))
+    if not got_audio:
+        raise RuntimeError("Aucun son reçu")
+    return events
+
+
+def build_word_timings(text: str, events: list, audio_dur: float) -> list[dict]:
+    """Minutage mot à mot : réel si le service le fournit, sinon réparti proportionnellement (jamais vide)."""
+    words_ev = [e for e in events if e[3] == "W" and e[2].strip()]
+    if words_ev:
+        return [{"word": t, "start": s, "end": s + d} for s, d, t, _ in words_ev]
+    sent_ev = [e for e in events if e[3] == "S" and e[2].strip()]
+    spans = []
+    if sent_ev:
+        for k, (s, d, t, _) in enumerate(sent_ev):
+            end = s + d if d > 0 else (sent_ev[k + 1][0] if k + 1 < len(sent_ev) else audio_dur)
+            spans.append((s, end, t))
+    else:
+        spans = [(0.0, audio_dur, text)]
+    out = []
+    for s, e, t in spans:
+        ws = t.split()
+        if not ws:
+            continue
+        tot = sum(len(w) + 1 for w in ws)
+        pos = s
+        for w in ws:
+            dl = (e - s) * (len(w) + 1) / tot
+            out.append({"word": w, "start": pos, "end": pos + dl})
+            pos += dl
+    return out
+
+
+def synthesize_with_timings(text: str, voice: str, speed_pct: int, out_path: Path, slide_no: int = 0) -> list[dict]:
+    rate = f"{speed_pct:+d}%"
+    parts, events, offset, used_fallback = [], [], 0.0, False
+    for n, chunk in enumerate(_chunk_text(text)):
+        part = out_path.with_name(f"{out_path.stem}_p{n}.mp3")
+        ev, err = None, None
+        for attempt in range(4):  # 1er essai mot à mot, les suivants en mode simple
+            try:
+                ev = asyncio.run(_tts_once(chunk, voice, rate, part, "WordBoundary" if attempt == 0 else None))
+                break
+            except Exception as e:
+                err = e
+                time.sleep(1.5 * (attempt + 1))
+        if ev is None:
+            try:
+                from gtts import gTTS
+                gTTS(chunk, lang="fr").save(str(part))
+                ev, used_fallback = [], True
+            except Exception as e2:
+                raise RuntimeError(
+                    "La voix n'a pas pu être générée (service Microsoft puis service de secours). "
+                    f"Réessaie dans quelques minutes. Détail : {err} / {e2}"
+                )
+        events += [(offset + t, d, tx, k) for t, d, tx, k in ev]
+        offset += get_duration(part)
+        parts.append(part)
+    with open(out_path, "wb") as f:
+        for p in parts:
+            f.write(p.read_bytes())
+    if used_fallback:
+        FALLBACK_VOICE_SLIDES.append(slide_no)
+    return build_word_timings(text, events, get_duration(out_path))
 
 
 def _fmt_ass_time(sec: float) -> str:
@@ -727,7 +816,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
             styled_words = []
             for k, item in enumerate(group):
-                word_txt = item["word"]
+                word_txt = item["word"].replace("{", "(").replace("}", ")")
                 if k == active_j:
                     styled_words.append(r"{\c&H0038D9FF&}" + word_txt + r"{\c&H00FFFFFF&}")
                 else:
@@ -993,9 +1082,14 @@ def finalize_master_video(
     total_dur = max(0.5, get_duration(temp_concat))
 
     post_inputs = ["-i", str(temp_concat)]
-    v_filter = "[0:v]null[v_final]"
     if show_progress_bar:
-        v_filter = f"[0:v]drawbox=x=0:y=1072:w='1920*(t/{total_dur:.3f})':h=8:color=#2563EB@0.95:t=fill[v_final]"
+        # barre qui avance avec le temps (le filtre drawbox ne connaît pas la variable de temps)
+        v_filter = (
+            "color=c=0x2563EB:s=1920x8:r=25[pbar];"
+            f"[0:v][pbar]overlay=x='-w+w*t/{total_dur:.3f}':y=1072:shortest=1[v_final]"
+        )
+    else:
+        v_filter = "[0:v]null[v_final]"
 
     if music_path is not None and music_path.exists():
         post_inputs += ["-stream_loop", "-1", "-i", str(music_path)]
@@ -1038,6 +1132,9 @@ def generate_video(
     show_progress_bar: bool,
     progress,
 ):
+    """Retourne (chemin de la vidéo, liste d'avertissements)."""
+    FALLBACK_VOICE_SLIDES.clear()
+    warnings_out = []
     segments, durations = [], []
     total = len(images)
 
@@ -1049,9 +1146,13 @@ def generate_video(
 
     if is_presenter_img and presenter_style == "Buste détouré (façon Synthesia)" and avatar_engine == "Image fixe détourée uniquement":
         progress.progress(0.05, text="Détourage studio de la présentatrice…")
-        cutout_path = workdir / "presenter_cutout.png"
-        active_presenter = prepare_presenter_cutout(presenter_path, cutout_path)
+        try:
+            active_presenter = prepare_presenter_cutout(presenter_path, workdir / "presenter_cutout.png")
+        except Exception as e:
+            warnings_out.append(f"Détourage impossible ({type(e).__name__}) : photo d'origine utilisée.")
+            active_presenter = presenter_path
 
+    avatar_ok = True  # après un premier échec d'animation, on n'insiste pas sur les diapos suivantes
     for i, (img, cfg) in enumerate(zip(images, slide_configs)):
         progress.progress(0.10 + (i / total) * 0.75, text=f"Production diapo {i + 1}/{total}…")
         seg = workdir / f"seg_{i + 1:03d}.mp4"
@@ -1060,25 +1161,28 @@ def generate_video(
         audio, word_timings, slide_presenter = None, [], None
         if text:
             audio = workdir / f"voice_{i + 1:03d}.mp3"
-            word_timings = synthesize_with_timings(text, voice, speed_pct, audio)
+            word_timings = synthesize_with_timings(text, voice, speed_pct, audio, i + 1)
 
-            if active_presenter is not None:
-                if is_presenter_img and avatar_engine == "Animation parlante gratuite (HuggingFace SadTalker)":
-                    progress.progress(
-                        0.10 + (i / total) * 0.75,
-                        text=f"Synchronisation labiale présentatrice — Diapo {i + 1}/{total}…",
-                    )
-                    avatar_mp4 = workdir / f"avatar_{i + 1:03d}.mp4"
-                    slide_presenter = generate_talking_avatar_free_hf(active_presenter, audio, avatar_mp4)
-                elif is_presenter_img and avatar_engine == "Animation parlante Pro (API D-ID)" and did_api_key.strip():
-                    progress.progress(
-                        0.10 + (i / total) * 0.75,
-                        text=f"Synchronisation labiale D-ID — Diapo {i + 1}/{total}…",
-                    )
-                    avatar_mp4 = workdir / f"avatar_{i + 1:03d}.mp4"
-                    slide_presenter = generate_talking_avatar_did(active_presenter, audio, did_api_key, avatar_mp4)
-                else:
+        if active_presenter is not None:
+            slide_presenter = active_presenter
+            wants_anim = is_presenter_img and audio is not None and (
+                avatar_engine == "Animation parlante gratuite (HuggingFace SadTalker)"
+                or (avatar_engine == "Animation parlante Pro (API D-ID)" and did_api_key.strip())
+            )
+            if wants_anim and avatar_ok:
+                progress.progress(0.10 + (i / total) * 0.75, text=f"Animation de la présentatrice — diapo {i + 1}/{total}…")
+                avatar_mp4 = workdir / f"avatar_{i + 1:03d}.mp4"
+                try:
+                    if avatar_engine.startswith("Animation parlante gratuite"):
+                        slide_presenter = generate_talking_avatar_free_hf(active_presenter, audio, avatar_mp4)
+                    else:
+                        slide_presenter = generate_talking_avatar_did(active_presenter, audio, did_api_key, avatar_mp4)
+                except Exception as e:
+                    avatar_ok = False
                     slide_presenter = active_presenter
+                    warnings_out.append(
+                        f"Animation parlante indisponible dès la diapo {i + 1} ({str(e)[:120]}) : photo fixe utilisée."
+                    )
 
         dur = build_segment(
             workdir, i + 1, img, audio, word_timings, pause, silent_duration,
@@ -1093,8 +1197,13 @@ def generate_video(
     finalize_master_video(
         segments, durations, slide_configs, music_path, music_vol, show_progress_bar, final
     )
+    if FALLBACK_VOICE_SLIDES:
+        warnings_out.append(
+            "Voix de secours (Google) utilisée sur les diapos : " + ", ".join(map(str, sorted(set(FALLBACK_VOICE_SLIDES))))
+            + ". Relance plus tard pour retrouver la voix choisie."
+        )
     progress.progress(1.0, text="Terminé !")
-    return final
+    return final, warnings_out
 
 
 def extract_phrase_suggestions(script_text: str) -> list[str]:
@@ -1127,8 +1236,10 @@ with st.sidebar:
         "Clé API Google Gemini (gratuit sur aistudio.google.com)",
         value=secret_gemini_key,
         type="password",
-        help="Scénarise l'ensemble du module en analysant les visuels de toutes les diapositives.",
+        help="Scénarise l'ensemble du module en analysant les visuels de toutes les diapositives. "
+             "Les diapositives sont alors envoyées à Google.",
     )
+    gemini_model = st.text_input("Modèle Gemini", value="gemini-flash-latest")
     training_context = st.text_input(
         "Thème / public de la formation",
         placeholder="Ex: Accueil sécurité chantier - règles EPI et consignation",
@@ -1144,32 +1255,33 @@ with st.sidebar:
     show_progress_bar = st.checkbox("Barre de progression en bas", value=True)
 
     st.divider()
-    st.header("3. Banque de Musique Libre de Droits")
-    selected_music = st.selectbox("Ambiance musicale intégrée", list(ROYALTY_FREE_MUSIC_BANK.keys()), index=1)
+    st.header("3. Banque de Musique")
+    selected_music = st.selectbox("Ambiance musicale intégrée", list(ROYALTY_FREE_MUSIC_BANK.keys()), index=0,
+                                  help="Vérifie la licence des morceaux avant toute diffusion officielle.")
     custom_music_file = st.file_uploader("Ou importe ton propre MP3", type=["mp3", "wav", "m4a"])
     music_vol = st.slider("Volume musique (auto-ducking actif)", 0.05, 0.50, 0.20, step=0.02)
 
     st.divider()
-    st.header("4. Présentatrice Parlante")
+    st.header("4. Présentatrice")
     presenter_file = st.file_uploader(
         "Photo portrait (JPG/PNG) ou vidéo déjà animée",
         type=["png", "jpg", "jpeg", "webp", "mp4", "mov", "webm"],
     )
-    avatar_engine = st.selectbox(
-        "Mode d'animation de la photo",
-        [
-            "Animation parlante gratuite (HuggingFace SadTalker)",
-            "Animation parlante Pro (API D-ID)",
-            "Image fixe détourée uniquement",
-        ],
-    )
+    presenter_style = st.selectbox("Style d'affichage", PRESENTER_STYLES, index=0,
+                                   help="« Buste détouré » nécessite le mode « Image fixe détourée uniquement ».")
+    presenter_pos = st.selectbox("Position", ["Bas droite", "Bas gauche"])
+    avatar_engine = st.selectbox("Mode d'animation de la photo", AVATAR_ENGINES, index=0)
     did_api_key = ""
     if avatar_engine == "Animation parlante Pro (API D-ID)":
         did_api_key = st.text_input("Clé API D-ID", type="password")
+    if avatar_engine == "Animation parlante gratuite (HuggingFace SadTalker)":
+        st.caption("⚠️ Serveurs gratuits : plusieurs minutes par diapo, parfois indisponibles. "
+                   "En cas d'échec, la photo fixe est utilisée automatiquement.")
 
     st.divider()
     st.header("5. Réglages par défaut")
-    default_effect_label = st.selectbox("Caméra par défaut", list(CAMERA_EFFECTS.keys()), index=0)
+    default_effect_label = st.selectbox("Caméra par défaut", list(CAMERA_EFFECTS.keys()), index=0,
+                                        help="Les mouvements de caméra décalent les mises en avant : garde « Statique ».")
     default_trans_label = st.selectbox("Transition par défaut", list(TRANSITIONS.keys()), index=0)
     default_trans_dur = st.slider("Durée transition (s)", 0.2, 2.0, 0.6, step=0.1)
 
@@ -1194,7 +1306,7 @@ if uploaded:
             with st.spinner("Scénarisation complète du module par analyse visuelle (IA)…"):
                 try:
                     initial_scripts = generate_pedagogical_scripts_with_vision(
-                        images, structured_lines, notes, gemini_api_key, training_context
+                        images, structured_lines, notes, gemini_api_key, training_context, gemini_model
                     )
                     ai_done = True
                 except Exception as e:
@@ -1219,8 +1331,8 @@ if uploaded:
         )
     else:
         st.warning(
-            "⚠️ **Mode local actif** : pour une rédaction de niveau studio qui analyse réellement les **images et schémas** de tes slides "
-            "avec des transitions sur-mesure, renseigne ta clé gratuite **Google Gemini** dans le panneau gauche (étape 1) puis clique sur le bouton ci-dessous."
+            "⚠️ **Mode local actif** : pour une rédaction de niveau studio qui analyse réellement les **images et schémas** de tes slides, "
+            "renseigne ta clé gratuite **Google Gemini** dans le panneau gauche (étape 1) puis clique sur le bouton ci-dessous."
         )
 
     col_ai_btn, col_ai_info = st.columns([1.6, 2.4])
@@ -1236,6 +1348,7 @@ if uploaded:
                         st.session_state["notes"],
                         gemini_api_key,
                         training_context,
+                        gemini_model,
                     )
                     for i, sc in enumerate(smart_scripts):
                         st.session_state[f"script_{file_id}_{i}"] = sc
@@ -1413,17 +1526,23 @@ if uploaded:
             presenter_path = workdir / f"presenter_{presenter_file.name}"
             presenter_path.write_bytes(presenter_file.getvalue())
 
-        music_path = get_music_file(selected_music, custom_music_file, workdir)
+        music_path = None
+        try:
+            music_path = get_music_file(selected_music, custom_music_file, workdir)
+        except Exception as e:
+            st.warning(f"Musique indisponible ({type(e).__name__}) : vidéo générée sans musique.")
 
         progress = st.progress(0.0, text="Initialisation…")
         try:
-            final = generate_video(
+            final, gen_warnings = generate_video(
                 workdir, images, slide_configs, VOICES[voice_label], speed, pause,
                 silent_duration, presenter_path, presenter_style, presenter_pos,
                 avatar_engine, did_api_key, music_path, music_vol, show_subtitles,
                 show_progress_bar, progress,
             )
             st.session_state["video"] = final.read_bytes()
+            for w in gen_warnings:
+                st.warning(w)
         except Exception as e:
             st.error(f"Échec de la génération : {e}")
 
