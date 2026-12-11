@@ -1,4 +1,4 @@
 libreoffice-impress
 fonts-liberation
-libreoffice-core
-fonts-dejavu
+fonts-dejavu-core
+fontconfig
